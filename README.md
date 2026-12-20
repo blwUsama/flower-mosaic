@@ -13,7 +13,8 @@ vertical edge, so outlines like faces, door frames and text come through.
 | file | what it does |
 |---|---|
 | `mosaic.py` | **v2 entry point**: `build` / `image` / `run` |
-| `tilesets.py` | named tile sets: folders, downloads, licences |
+| `tilesets.py` | the decks: folders, sources, licences |
+| `sources.py` | Wikimedia Commons downloader (with credits) and the jigsaw-piece generator |
 | `mosaic_cam.py` | v1 live/still mosaic; also provides the camera, TV window and MJPEG stream used by v2 |
 | `build_tiles.py`, `build_lut.py` | v1 build steps; v2 reuses their cropping, colour variants and coverage stats |
 | `mosaic_common.py` | shared helpers: BGR→Lab, nearest-tile search, tile resizing |
@@ -23,12 +24,14 @@ vertical edge, so outlines like faces, door frames and text come through.
 ```bash
 sudo apt install -y python3-picamera2 python3-opencv python3-numpy
 cd ~/flower-mosaic
-python3 mosaic.py build --set flowers emoji --tile 8 16 32 --grid 2
-python3 mosaic.py build --set textures --grid 2          # 625 MB download, optional
+python3 mosaic.py build --set flowers creepy puzzle textures paintings glass bugs minerals \
+                        --tile 16 8 --grid 2             # downloads ~1.3 GB the first time
 ```
 
-Each set downloads itself the first time (an interrupted download restarts on the next
-build). If the v1 photos are in `tiles_raw/flower_photos`, they are moved into the new
+Each deck fetches its own images the first time. Anything that didn't finish (an
+interrupted download, an overloaded Commons search) is retried on the next build.
+It's quicker to build on a laptop and copy only the built banks:
+`scp -r tilesets usama@<pi>:~/flower-mosaic/` (the `*.npz` files are all the Pi needs). If the v1 photos are in `tiles_raw/flower_photos`, they are moved into the new
 place instead of being downloaded again.
 
 ## Run
@@ -51,7 +54,8 @@ They work in the TV window **and** typed straight into the SSH terminal (no Ente
 
 | key | action |
 |---|---|
-| `1` `2` `3` `4` | tile set: flowers / emoji / textures / mine (all built sets are preloaded) |
+| `1`…`8` | deck: flowers, creepy, puzzle, textures, paintings, glass, bugs, minerals |
+| `9` `0` | emoji, mine (all built decks are preloaded) |
 | `e` | edge matching on/off, to compare with v1 |
 | `+` `-` | tile size, stepping through the sizes you've built |
 | `b` | blend in the true colour on/off |
@@ -79,7 +83,7 @@ They work in the TV window **and** typed straight into the SSH terminal (no Ente
 
 Build flags: `--set` (several allowed), `--tile` and `--grid` (several allowed),
 `--augment [mirror|rotate]`, `--bg black|white|both` (emoji), `--recolor/--no-recolor`,
-`--max-tiles` (default 40000), `--k` (shortlist stored in the LUT, default 32).
+`--max-tiles` (default 100000), `--k` (shortlist stored in the LUT, default 32).
 
 ### Speed
 
@@ -119,16 +123,29 @@ Expect the Pi 4 to be 5–8× slower. If it's too slow, tune in this order: `--r
 Test image (text, shapes and stripes over a photo), correlation between the original's edges
 and the mosaic's: edges off 0.48, G=2 0.74, G=3 0.77. The comparison images are in `examples/`.
 
-## Tile sets and licences
+## Decks and licences
+
+Picked for natural variety in **both** colour and edges. Flowers alone are mostly round shapes.
+
+| key | deck | what | source and licence |
+|---|---|---|---|
+| 1 | `flowers` | ~11,800 flower photos | TensorFlow `flower_photos` (**CC-BY 2.0**, photographers in `raw/flower_photos/LICENSE.txt`) + [Oxford 102 Flowers](https://www.robots.ox.ac.uk/~vgg/data/flowers/102/) (no licence stated: research/personal use, don't redistribute) |
+| 2 | `creepy` | vintage Halloween costumes, antique dolls, mannequins, gas masks, scarecrows, ventriloquist dummies, marionettes, abandoned asylums | Wikimedia Commons |
+| 3 | `puzzle` | 8,000 jigsaw pieces cut from the flower photos, randomly rotated on a dark table | generated (same licences as flowers) |
+| 4 | `textures` | [DTD](https://www.robots.ox.ac.uk/~vgg/data/dtd/): 5,640 texture photos (stripes, cracks, dots, ...) | "made available ... for research purposes", no formal licence; cite Cimpoi et al., CVPR 2014 |
+| 5 | `paintings` | portraits, landscapes, still lifes, ukiyo-e, illuminated manuscripts, frescos | Wikimedia Commons (mostly public domain) |
+| 6 | `glass` | stained glass: saturated colour with hard black lead lines | Wikimedia Commons |
+| 7 | `bugs` | jewel beetles, butterflies, moths, dragonflies, caterpillars | Wikimedia Commons |
+| 8 | `minerals` | geodes, agate, opal, malachite, crystals | Wikimedia Commons |
+| 9 | `emoji` | [OpenMoji](https://openmoji.org) | **CC BY-SA 4.0**. Credit "All emojis designed by OpenMoji" |
+| 0 | `mine` | your photos in `tilesets/mine/raw/` | yours |
+
+**Wikimedia Commons decks** only contain freely licensed files (CC BY, CC BY-SA or public domain).
+Each file's licence, author and source page is recorded in `tilesets/<deck>/raw/CREDITS.tsv`.
+Fine for a personal mosaic; if you publish one, credit the authors listed there. To change what a deck
+contains, edit its search terms in `tilesets.py`, delete its `raw/` and build it again.
 
 Raw images and builds stay out of git (`tilesets/` is ignored).
-
-| set | source | licence |
-|---|---|---|
-| `flowers` | TensorFlow `flower_photos`, ~3,670 Flickr photos | **CC-BY 2.0**. Photographers are listed in `raw/flower_photos/LICENSE.txt`; credit them if you publish mosaics |
-| `emoji` | [OpenMoji](https://openmoji.org) 72×72 colour PNGs, ~4,500 | **CC BY-SA 4.0**. Credit "All emojis designed by OpenMoji"; shared derivatives must keep the same licence |
-| `textures` | [DTD](https://www.robots.ox.ac.uk/~vgg/data/dtd/), 5,640 texture photos | no formal licence; the authors say it's "made available ... for research purposes". Fine for a personal project, don't redistribute. Cite Cimpoi et al., CVPR 2014 |
-| `mine` | your photos in `tilesets/mine/raw/` | yours |
 
 ## v1 scripts
 
