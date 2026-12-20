@@ -3,6 +3,7 @@
 
     python3 mosaic_cam.py --image test.jpg          # still photo -> test_mosaic.png
     python3 mosaic_cam.py                           # live camera, fullscreen on the TV
+    python3 mosaic_cam.py --display stream          # live, MJPEG on http://<pi-ip>:8080/
 
 How one frame becomes a mosaic (all numpy, no per-patch Python loops):
   1. crop the frame to a whole number of TILE x TILE patches
@@ -180,9 +181,108 @@ class TvSink:
         cv2.destroyAllWindows()
 
 
+class MjpegSink:
+    """MJPEG over HTTP: a browser or VLC on the laptop opens
+    http://<pi-ip>:PORT/ (page) or http://<pi-ip>:PORT/stream.mjpg (raw).
+    Frames are only JPEG-encoded while somebody is watching."""
+
+    PAGE = (b"<!doctype html><title>flower mosaic</title>"
+            b"<body style='margin:0;background:#000'>"
+            b"<img src='/stream.mjpg' style='width:100vw;height:100vh;object-fit:contain'>")
+
+    def __init__(self, port, quality):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        self.quality = quality
+        self.cond = threading.Condition()
+        self.jpeg, self.seq, self.clients = None, 0, 0
+        sink = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                if self.path in ("/", "/index.html"):
+                    self._send(200, "text/html", sink.PAGE)
+                elif self.path.startswith("/snapshot.jpg"):
+                    jpeg = sink.wait_frame(-1)[1]
+                    self._send(200, "image/jpeg", jpeg)
+                elif self.path.startswith("/stream.mjpg"):
+                    self.stream()
+                else:
+                    self._send(404, "text/plain", b"not found")
+
+            def _send(self, code, ctype, body):
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def stream(self):
+                self.send_response(200)
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                self.end_headers()
+                with sink.cond:
+                    sink.clients += 1
+                seq = -1
+                try:
+                    while True:
+                        seq, jpeg = sink.wait_frame(seq)
+                        self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n"
+                                         b"Content-Length: %d\r\n\r\n" % len(jpeg))
+                        self.wfile.write(jpeg + b"\r\n")
+                except ConnectionError:              # viewer went away
+                    pass
+                finally:
+                    with sink.cond:
+                        sink.clients -= 1
+
+        ThreadingHTTPServer.daemon_threads = True
+        self.server = ThreadingHTTPServer(("", port), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        print(f"MJPEG stream on http://{local_ip()}:{port}/  "
+              f"(VLC: http://{local_ip()}:{port}/stream.mjpg)")
+
+    def wait_frame(self, last_seq):
+        """Block until there's a frame newer than last_seq."""
+        with self.cond:
+            self.cond.wait_for(lambda: self.jpeg is not None and self.seq != last_seq)
+            return self.seq, self.jpeg
+
+    def show(self, img, force=False):
+        if self.clients or force or self.jpeg is None:
+            ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, self.quality])
+            with self.cond:
+                self.jpeg, self.seq = buf.tobytes(), self.seq + 1
+                self.cond.notify_all()
+        return True
+
+    def close(self):
+        self.server.shutdown()
+
+
+def local_ip():
+    """Best guess at this machine's LAN address (no packets are sent)."""
+    import socket
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("10.255.255.255", 1))
+        return s.getsockname()[0]
+    except OSError:
+        return "localhost"
+    finally:
+        s.close()
+
+
 def open_sink(args):
     if args.display == "tv":
         return TvSink(fullscreen=not args.windowed)
+    if args.display == "stream":
+        return MjpegSink(args.port, args.quality)
     return None
 
 
@@ -279,9 +379,11 @@ def parse_args(argv=None):
     ap.add_argument("--res", default="640x480", help="capture resolution WxH")
     ap.add_argument("--source", default="picam",
                     help="'picam', a webcam index, a file, or e.g. tcp://<pi-ip>:8888")
-    ap.add_argument("--display", choices=("tv", "none"),
+    ap.add_argument("--display", choices=("tv", "stream", "none"),
                     help="output (live default: tv; --image default: only save the file)")
     ap.add_argument("--windowed", action="store_true", help="tv: window instead of fullscreen")
+    ap.add_argument("--port", type=int, default=8080, help="stream: HTTP port")
+    ap.add_argument("--quality", type=int, default=80, help="stream: JPEG quality")
     ap.add_argument("--stats-every", type=float, default=2.0, help="seconds between fps lines")
     args = ap.parse_args(argv)
     if args.display == "none":
