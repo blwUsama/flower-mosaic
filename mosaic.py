@@ -36,9 +36,31 @@ def square_crop(img, frac=1.0):
     return img[y:y + s, x:x + s]
 
 
+BG_COLORS = {"black": (0, 0, 0), "white": (255, 255, 255)}
+MIN_COVERAGE = 0.15     # skip transparent images that are less than 15% opaque
+
+
+def composite(bgra, color):
+    """Alpha-blend a BGRA image onto a solid background colour."""
+    a = bgra[..., 3:4].astype(np.float32) / 255
+    bg = np.array(color, np.float32)
+    return (bgra[..., :3] * a + bg * (1 - a) + 0.5).astype(np.uint8)
+
+
 def load_tile_images(path, cfg, bg):
-    """One source image -> list of BGR crops (more than one for bg='both')."""
-    img = load_photo(path)
+    """One source image -> list of BGR crops (two for bg='both')."""
+    if cfg.get("alpha"):
+        img = cv2.imdecode(np.fromfile(str(path), np.uint8), cv2.IMREAD_UNCHANGED)
+        if img is None or img.ndim != 3:
+            return []
+        if img.shape[2] == 4:
+            if (img[..., 3] > 127).mean() < MIN_COVERAGE:      # near-empty glyph
+                return []
+            bgs = ["black", "white"] if bg == "both" else [bg]
+            return [square_crop(composite(img, BG_COLORS[b]), cfg["crop"]) for b in bgs]
+        img = img[..., :3]
+    else:
+        img = load_photo(path)
     if img is None or min(img.shape[:2]) < 8:
         return []
     return [square_crop(img, cfg["crop"])]
@@ -258,7 +280,9 @@ def main(argv=None):
     b.add_argument("--max-tiles", type=int, default=40000, help="cap on tiles per bank")
     b.add_argument("--recolor", action=argparse.BooleanOptionalAction, default=None,
                    help="add hue-rotated/dark/grey variants (default: per set)")
-    b.add_argument("--bg", default="black", choices=("black",), help="background for transparent images")
+    b.add_argument("--bg", default="black", choices=("black", "white", "both"),
+                   help="background for transparent images (emoji); 'both' keeps both "
+                        "versions so each patch can pick its background")
 
     def render_flags(p):
         p.add_argument("--set", default="flowers")

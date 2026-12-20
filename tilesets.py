@@ -23,6 +23,11 @@ SETS = {
         fmt="tgz", size="~230 MB",
         licence="CC-BY 2.0, photographers credited in raw/flower_photos/LICENSE.txt",
         crop=1.0, recolor=True, rotate=True),
+    "emoji": dict(
+        url="https://github.com/hfg-gmuend/openmoji/releases/latest/download/openmoji-72x72-color.zip",
+        fmt="zip", size="~8 MB",
+        licence="OpenMoji, CC BY-SA 4.0 ('All emojis designed by OpenMoji')",
+        crop=1.0, recolor=False, rotate=False, alpha=True),
     "textures": dict(
         url="https://www.robots.ox.ac.uk/~vgg/data/dtd/download/dtd-r1.0.1.tar.gz",
         fmt="tgz", size="~625 MB",
