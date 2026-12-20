@@ -98,9 +98,36 @@ def subsample(tiles, n, seed=0):
     return tiles[keep]
 
 
-def grid_descriptors(tiles, grid):
-    """Per-tile descriptor. grid 1 = just the mean Lab colour (v1)."""
-    return lab_means(tiles)
+def grid_lab(img, rows, cols, G):
+    """An image of rows x cols patches -> one G*G*3 Lab descriptor per patch.
+
+    Area-shrinking the whole image to (cols*G, rows*G) averages each patch
+    down to G x G cells in one call; Lab is converted once; reshape+transpose
+    groups the cells by patch. The camera frames and the tiles both go
+    through this function, so their descriptors are directly comparable.
+    """
+    small = cv2.resize(img, (cols * G, rows * G), interpolation=cv2.INTER_AREA)
+    lab = bgr_to_lab(small)
+    return lab.reshape(rows, G, cols, G, 3).transpose(0, 2, 1, 3, 4).reshape(rows * cols, G * G * 3)
+
+
+def grid_descriptors(tiles, grid, sheet_cols=128, sheet_rows=64):
+    """Per-tile descriptor: G x G grid of Lab colours (grid 1 = mean Lab, v1).
+    Tiles are laid out as big sheets so grid_lab() treats them exactly like
+    patches of a camera frame."""
+    if grid == 1:
+        return lab_means(tiles)
+    n, T = len(tiles), tiles.shape[1]
+    per_sheet = sheet_cols * sheet_rows
+    out = np.empty((n, grid * grid * 3), np.float32)
+    for s in range(0, n, per_sheet):
+        chunk = tiles[s:s + per_sheet]
+        rows = -(-len(chunk) // sheet_cols)
+        pad = np.zeros((rows * sheet_cols - len(chunk), T, T, 3), np.uint8)
+        sheet = (np.concatenate([chunk, pad]).reshape(rows, sheet_cols, T, T, 3)
+                 .transpose(0, 2, 1, 3, 4).reshape(rows * T, sheet_cols * T, 3))
+        out[s:s + len(chunk)] = grid_lab(sheet, rows, sheet_cols, grid)[:len(chunk)]
+    return out
 
 
 def build_lut(means, k):
@@ -126,16 +153,16 @@ def cmd_build(args):
                 tiles = recolor_variants(tiles)
             tiles = subsample(tiles, args.max_tiles)
             means = lab_means(tiles)
-            desc = grid_descriptors(tiles, args.grid)
             lut = build_lut(means, args.k)
-            out = tilesets.bank_path(name, tile, args.grid)
-            np.savez(out, tiles=tiles, means=means, desc=desc.astype(np.float32), lut=lut,
-                     tile=tile, grid=args.grid)
             med, gap = gap_stats(means)
-            print(f"[{name}] {out.name}: {len(tiles)} tiles"
-                  f"{' (with hue/dark/grey variants)' if recolor else ''}, "
-                  f"colour coverage median dE {med:.1f}, {gap:.0f}% gap, "
-                  f"{time.time() - t0:.0f}s")
+            for grid in args.grid:
+                desc = grid_descriptors(tiles, grid)
+                out = tilesets.bank_path(name, tile, grid)
+                np.savez(out, tiles=tiles, means=means, desc=desc, lut=lut, tile=tile, grid=grid)
+                print(f"[{name}] {out.name}: {len(tiles)} tiles"
+                      f"{' (with hue/dark/grey variants)' if recolor else ''}, "
+                      f"colour coverage median dE {med:.1f}, {gap:.0f}% gap, "
+                      f"{time.time() - t0:.0f}s")
 
 
 # ==========================================================================
@@ -275,7 +302,8 @@ def main(argv=None):
     b = sub.add_parser("build", help="download (if needed) and build tile banks")
     b.add_argument("--set", nargs="+", default=["flowers"], help=f"one or more of {list(tilesets.SETS)}")
     b.add_argument("--tile", type=int, nargs="+", default=[16], help="tile sizes, e.g. 8 16 32")
-    b.add_argument("--grid", type=int, default=1, choices=(1,), help="descriptor grid G")
+    b.add_argument("--grid", type=int, nargs="+", default=[2], choices=(1, 2, 3),
+                   help="descriptor grid G (1 = mean colour only, v1); several allowed")
     b.add_argument("--k", type=int, default=32, help="shortlist size stored in the LUT")
     b.add_argument("--max-tiles", type=int, default=40000, help="cap on tiles per bank")
     b.add_argument("--recolor", action=argparse.BooleanOptionalAction, default=None,
