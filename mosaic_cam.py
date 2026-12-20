@@ -77,12 +77,16 @@ class Mosaic:
         return out
 
 
+ROTATIONS = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180,
+             270: cv2.ROTATE_90_COUNTERCLOCKWISE}
+
+
 def orient(img, rotate, hflip):
-    """Software rotate/flip (for still images and non-Pi sources)."""
-    if rotate == 180:
-        img = cv2.rotate(img, cv2.ROTATE_180)
+    """Software flip, then clockwise rotate (same order as the Pi camera path)."""
     if hflip:
         img = cv2.flip(img, 1)
+    if rotate in ROTATIONS:
+        img = cv2.rotate(img, ROTATIONS[rotate])
     return img
 
 
@@ -92,12 +96,15 @@ def orient(img, rotate, hflip):
 class PiCamSource:
     """Pi camera via picamera2. "RGB888" in picamera2 is laid out [B, G, R]
     per pixel, which is exactly OpenCV's BGR, so frames need no conversion.
-    Rotation/flip happen in the camera pipeline (free): 180 deg = h+v flip."""
+    hflip and 180 deg happen in the camera pipeline (free; 180 = h+v flip).
+    The camera can't do 90/270, so those turn the frame in software after
+    capture (~1-2 ms) and the output becomes portrait."""
 
     def __init__(self, size, rotate, hflip):
         from picamera2 import Picamera2
         from libcamera import Transform
         rot = rotate == 180
+        self.sw_rotate = ROTATIONS.get(rotate) if rotate in (90, 270) else None
         self.cam = Picamera2()
         cfg = self.cam.create_video_configuration(
             main={"size": size, "format": "RGB888"},
@@ -109,7 +116,10 @@ class PiCamSource:
         self.cam.start()
 
     def read(self):
-        return self.cam.capture_array("main")
+        frame = self.cam.capture_array("main")
+        if self.sw_rotate is not None:
+            frame = cv2.rotate(frame, self.sw_rotate)
+        return frame
 
     def close(self):
         self.cam.stop()
@@ -374,7 +384,8 @@ def parse_args(argv=None):
     ap.add_argument("--topk", type=int, default=1, help="tile randomness (1 = off, max 8)")
     ap.add_argument("--blend", type=float, default=0.0,
                     help="0..1, mix in the patch's true colour to hide colour gaps")
-    ap.add_argument("--rotate", type=int, default=0, choices=(0, 180))
+    ap.add_argument("--rotate", type=int, default=0, choices=(0, 90, 180, 270),
+                    help="clockwise degrees; 90/270 are done in software")
     ap.add_argument("--hflip", action="store_true")
     ap.add_argument("--res", default="640x480", help="capture resolution WxH")
     ap.add_argument("--source", default="picam",

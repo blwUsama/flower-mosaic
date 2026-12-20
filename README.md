@@ -45,7 +45,7 @@ python3 mosaic_cam.py --display stream
 | `--topk N` | 1 | choose randomly among the N near-equal best tiles (max 8) so flat areas don't repeat one flower |
 | `--blend 0..1` | 0 | mix in the patch's true colour, which hides colours that have no matching flower |
 | `--display tv/stream/none` | tv | output |
-| `--rotate 0/180`, `--hflip` | | camera orientation (done in the camera hardware) |
+| `--rotate 0/90/180/270`, `--hflip` | | camera orientation, clockwise. 180 and hflip are done in the camera hardware; 90/270 in software (portrait output) |
 | `--source` | picam | or a webcam index, a video file, or `tcp://<pi-ip>:8888` |
 | `--windowed` | | TV: a normal window instead of fullscreen |
 
