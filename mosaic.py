@@ -98,6 +98,18 @@ def subsample(tiles, n, seed=0):
     return tiles[keep]
 
 
+def geometric_copies(tiles, mode):
+    """mirror: + left-right mirror (x2).  rotate: all 4 rotations, each also
+    mirrored (x8). The mean colour stays the same, but the grid descriptor
+    changes, so one image covers edges in several directions."""
+    out = [tiles, tiles[:, :, ::-1]]
+    if mode == "rotate":
+        for k in (1, 2, 3):
+            r = np.rot90(tiles, k, axes=(1, 2))
+            out += [r, r[:, :, ::-1]]
+    return np.ascontiguousarray(np.concatenate(out))
+
+
 def grid_lab(img, rows, cols, G):
     """An image of rows x cols patches -> one G*G*3 Lab descriptor per patch.
 
@@ -149,7 +161,13 @@ def cmd_build(args):
             tiles = resize_tiles(base, tile)
             if recolor:
                 tiles = recolor_variants(tiles)
-            tiles = subsample(tiles, args.max_tiles)
+            mode = args.augment
+            if mode == "auto":     # rotated emoji look odd: mirror only
+                mode = "rotate" if cfg["rotate"] else "mirror"
+            factor = {"none": 1, "mirror": 2, "rotate": 8}[mode]
+            tiles = subsample(tiles, args.max_tiles // factor)   # cap first: bounded memory
+            if factor > 1:
+                tiles = geometric_copies(tiles, mode)
             means = lab_means(tiles)
             lut = build_lut(means, args.k)
             med, gap = gap_stats(means)
@@ -370,6 +388,10 @@ def main(argv=None):
     b.add_argument("--max-tiles", type=int, default=40000, help="cap on tiles per bank")
     b.add_argument("--recolor", action=argparse.BooleanOptionalAction, default=None,
                    help="add hue-rotated/dark/grey variants (default: per set)")
+    b.add_argument("--augment", nargs="?", const="auto", default="none",
+                   choices=("none", "auto", "mirror", "rotate"),
+                   help="add mirrored/rotated copies. Bare --augment: rotate+mirror, "
+                        "emoji mirror only; '--augment rotate' forces rotations for emoji too")
     b.add_argument("--bg", default="black", choices=("black", "white", "both"),
                    help="background for transparent images (emoji); 'both' keeps both "
                         "versions so each patch can pick its background")
