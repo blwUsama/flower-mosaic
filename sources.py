@@ -179,9 +179,13 @@ def make_puzzle(photo_paths, dest: Path, n=2500, size=96, seed=0):
         mask = cv2.warpAffine(piece_mask(size, rng), rot, (size, size))
         photo = cv2.warpAffine(photo, rot, (size, size), borderMode=cv2.BORDER_REFLECT)
 
-        table = np.full((size, size, 3), rng.integers(10, 45, 3), np.float32)
+        # Around the piece: its neighbours in the same assembled picture,
+        # slightly shaded. (A dark empty table made every tile average out
+        # dark, so bright colours had no match: median dE 37.)
+        photo = photo.astype(np.float32)
+        table = photo * rng.uniform(0.6, 0.8)
         shadow = cv2.GaussianBlur(np.roll(mask, (3, 3), (0, 1)), (0, 0), 2.5)[..., None] / 255
-        table *= 1 - 0.6 * shadow
+        table *= 1 - 0.3 * shadow
         a = mask[..., None].astype(np.float32) / 255
         out = photo * a + table * (1 - a)
         edge = cv2.morphologyEx(mask, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
