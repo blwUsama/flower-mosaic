@@ -178,12 +178,29 @@ class Bank:
         self.lut = d["lut"]
         self.T, self.G = int(d["tile"]), int(d["grid"])
         self.tile_bgr = self.tiles.reshape(len(self.tiles), -1, 3).mean(1).astype(np.float32)
+        self._weighted = {}
+
+    def weigh(self, desc, w):
+        """[sqrt(w/G^2) * grid cells, sqrt(1-w) * mean colour] (see Renderer.match)."""
+        G2 = self.G * self.G
+        w = w if self.G > 1 else 0.0
+        mean = desc.reshape(len(desc), G2, 3).mean(1)
+        return np.hstack([np.sqrt(w / G2) * desc, np.sqrt(1 - w) * mean]).astype(np.float32)
+
+    def weighted(self, w):
+        """Tile vectors and their squared norms for edge weight w (cached)."""
+        w = round(float(w), 3)
+        if w not in self._weighted:
+            A = self.weigh(self.desc, w)
+            self._weighted[w] = (A, (A * A).sum(1))
+        return self._weighted[w]
 
 
 class Renderer:
     STAGES = ("descriptors", "match", "compose")
 
-    def __init__(self, blend=0.0, correct=0.0):
+    def __init__(self, edge_weight=0.7, k=32, blend=0.0, correct=0.0):
+        self.edge_weight, self.k = edge_weight, k
         self.blend, self.correct = blend, correct
         self.qtab = (np.arange(256) * LUT_LEVELS // 256).astype(np.intp)
         self.times = dict.fromkeys(self.STAGES, 0.0)
@@ -195,14 +212,36 @@ class Renderer:
         t0 = time.perf_counter()
         small, pdesc = self.describe(frame, rows, cols, bank.G)
         t1 = time.perf_counter()
-        q = self.qtab[small]
-        idx = bank.lut[q[..., 2], q[..., 1], q[..., 0], 0]
+        idx = self.match(bank, small, pdesc)
         t2 = time.perf_counter()
         out = self.compose(bank, idx, small)
         t3 = time.perf_counter()
         for k, dt in zip(self.STAGES, (t1 - t0, t2 - t1, t3 - t2)):
             self.times[k] += dt
         return out
+
+    def match(self, bank, small, pdesc):
+        """Two-stage match.
+        1. shortlist: the LUT cell of the patch's mean colour -> K candidate tiles
+        2. refine: score = w * shape + (1 - w) * colour, over all patches at once
+             shape  = squared distance of the G x G Lab grids (per cell)
+             colour = squared distance of the mean Lab colours
+        edge_weight 0 picks purely by colour; K 1 is exactly v1."""
+        rows, cols = small.shape[:2]
+        P = rows * cols
+        q = self.qtab[small]
+        k = max(1, min(self.k, bank.lut.shape[-1]))
+        cand = bank.lut[q[..., 2], q[..., 1], q[..., 0], :k].reshape(P, k).astype(np.intp)
+        if k == 1:
+            return cand.reshape(rows, cols)
+        # Both terms are squared distances, so they fold into ONE vector per
+        # tile: a = [sqrt(w/G^2) * grid, sqrt(1-w) * mean]. Then
+        # score = |a_t|^2 - 2 a_t . a_p  (+ a constant per patch): one gather
+        # and one batched dot product, ~2.4x faster than two distance passes.
+        A, An = bank.weighted(self.edge_weight)
+        ap = bank.weigh(pdesc, self.edge_weight)
+        score = An[cand] - 2 * np.einsum("pkd,pd->pk", A[cand], ap)
+        return cand[np.arange(P), score.argmin(1)].reshape(rows, cols)
 
     @staticmethod
     def describe(frame, rows, cols, G):
@@ -250,14 +289,26 @@ def cmd_image(args):
         sys.exit(f"Can't read {args.image}")
     img = orient(img, args.rotate, args.hflip)
     bank = load_bank(args)
-    r = Renderer(args.blend, args.correct)
-    t0 = time.perf_counter()
-    out = r.render(img, bank)
-    dt = time.perf_counter() - t0
     stem = Path(args.image).with_suffix("")
-    dest = args.out or f"{stem}_{bank.name}_t{bank.T}_g{bank.G}.png"
-    cv2.imwrite(str(dest), out)
-    print(f"{out.shape[1]}x{out.shape[0]} in {dt * 1000:.0f} ms -> {dest}")
+    tag = f"{stem}_{bank.name}_t{bank.T}_g{bank.G}"
+    weights = [0.0, args.edge_weight] if args.compare else [args.edge_weight]
+    outs = []
+    for w in weights:
+        r = Renderer(w, args.k, args.blend, args.correct)
+        t0 = time.perf_counter()
+        out = r.render(img, bank)
+        dt = time.perf_counter() - t0
+        dest = args.out if args.out and not args.compare else f"{tag}_e{w:g}.png"
+        cv2.imwrite(str(dest), out)
+        outs.append(out)
+        print(f"edge-weight {w:g}: {out.shape[1]}x{out.shape[0]} in {dt * 1000:.0f} ms  "
+              + "  ".join(f"{k} {v * 1000:.1f}" for k, v in r.times.items()) + f"  -> {dest}")
+    if args.compare:     # original | edges off | edges on
+        h, w_ = outs[0].shape[:2]
+        side = np.hstack([img[:h, :w_]] + outs)
+        dest = f"{tag}_compare.png"
+        cv2.imwrite(dest, side)
+        print(f"side by side (original | edges off | edges on) -> {dest}")
 
 
 def open_source(args):
@@ -277,7 +328,7 @@ def open_sink(args):
 
 def cmd_run(args):
     bank = load_bank(args)
-    r = Renderer(args.blend, args.correct)
+    r = Renderer(args.edge_weight, args.k, args.blend, args.correct)
     src, sink = open_source(args), open_sink(args)
     print(f"Live: set {bank.name}, {bank.T}px tiles, grid {bank.G}. Ctrl+C to stop.")
     frames, t_rep = 0, time.perf_counter()
@@ -326,7 +377,10 @@ def main(argv=None):
     def render_flags(p):
         p.add_argument("--set", default="flowers")
         p.add_argument("--tile", type=int, default=16)
-        p.add_argument("--grid", type=int, default=1, choices=(1,))
+        p.add_argument("--grid", type=int, default=2, choices=(1, 2, 3))
+        p.add_argument("--edge-weight", type=float, default=0.7,
+                       help="0..1, how much shape counts vs plain colour (0 = colour only)")
+        p.add_argument("--k", type=int, default=32, help="shortlist size (lower = faster)")
         p.add_argument("--blend", type=float, default=0.0)
         p.add_argument("--correct", type=float, default=0.0)
         p.add_argument("--rotate", type=int, default=0, choices=(0, 90, 180, 270))
@@ -335,6 +389,8 @@ def main(argv=None):
     i = sub.add_parser("image", help="mosaic a still image")
     i.add_argument("image")
     i.add_argument("--out")
+    i.add_argument("--compare", action="store_true",
+                   help="also render with edges off and save a side-by-side")
     render_flags(i)
 
     r = sub.add_parser("run", help="live camera mosaic")

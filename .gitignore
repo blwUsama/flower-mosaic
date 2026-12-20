@@ -16,3 +16,4 @@ venv/
 # v2 tile sets: raw images and builds stay local
 tilesets/
 snapshots/
+examples/
