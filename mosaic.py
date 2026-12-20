@@ -112,11 +112,9 @@ def grid_lab(img, rows, cols, G):
 
 
 def grid_descriptors(tiles, grid, sheet_cols=128, sheet_rows=64):
-    """Per-tile descriptor: G x G grid of Lab colours (grid 1 = mean Lab, v1).
+    """Per-tile descriptor: G x G grid of Lab colours (grid 1 = mean colour, v1).
     Tiles are laid out as big sheets so grid_lab() treats them exactly like
     patches of a camera frame."""
-    if grid == 1:
-        return lab_means(tiles)
     n, T = len(tiles), tiles.shape[1]
     per_sheet = sheet_cols * sheet_rows
     out = np.empty((n, grid * grid * 3), np.float32)
@@ -195,7 +193,7 @@ class Renderer:
         rows, cols = frame.shape[0] // T, frame.shape[1] // T
         frame = frame[:rows * T, :cols * T]
         t0 = time.perf_counter()
-        small = cv2.resize(frame, (cols, rows), interpolation=cv2.INTER_AREA)
+        small, pdesc = self.describe(frame, rows, cols, bank.G)
         t1 = time.perf_counter()
         q = self.qtab[small]
         idx = bank.lut[q[..., 2], q[..., 1], q[..., 0], 0]
@@ -205,6 +203,19 @@ class Renderer:
         for k, dt in zip(self.STAGES, (t1 - t0, t2 - t1, t3 - t2)):
             self.times[k] += dt
         return out
+
+    @staticmethod
+    def describe(frame, rows, cols, G):
+        """Patch mean colours (BGR uint8, for the LUT) and patch descriptors
+        (rows*cols x G*G*3 Lab, same as the tiles'). Two resizes, no loops."""
+        if G == 1:
+            small = cv2.resize(frame, (cols, rows), interpolation=cv2.INTER_AREA)
+            return small, bgr_to_lab(small).reshape(rows * cols, 3)
+        small_g = cv2.resize(frame, (cols * G, rows * G), interpolation=cv2.INTER_AREA)
+        small = cv2.resize(small_g, (cols, rows), interpolation=cv2.INTER_AREA)  # exact: integer factor G
+        pdesc = (bgr_to_lab(small_g).reshape(rows, G, cols, G, 3)
+                 .transpose(0, 2, 1, 3, 4).reshape(rows * cols, G * G * 3))
+        return small, pdesc
 
     def compose(self, bank, idx, small):
         T = bank.T
