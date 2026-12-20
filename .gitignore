@@ -12,3 +12,7 @@ __pycache__/
 .venv/
 venv/
 *.cache.npy
+
+# v2 tile sets: raw images and builds stay local
+tilesets/
+snapshots/

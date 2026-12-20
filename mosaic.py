@@ -1,0 +1,294 @@
+#!/usr/bin/env python3
+"""Mosaic Cam v2: one entry point for building tile sets and running the mosaic.
+
+    python3 mosaic.py build --set flowers --tile 16      # download if needed, build bank
+    python3 mosaic.py image test.jpg --set flowers       # still image -> PNG
+    python3 mosaic.py run --set flowers                  # live camera, fullscreen on the TV
+
+v1 scripts (build_tiles.py / build_lut.py / mosaic_cam.py) still work as before;
+this file reuses their pieces.
+"""
+import argparse
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import cv2
+
+import tilesets
+from build_tiles import augment as recolor_variants, gap_stats, lab_means, load_photo
+from mosaic_common import bgr_to_lab, nearest_k, resize_tiles
+from mosaic_cam import CvSource, MjpegSink, PiCamSource, TvSink, orient
+
+BASE = 32          # source crops are cached at 32 px, then shrunk per tile size
+LUT_LEVELS = 32
+
+
+# ==========================================================================
+# build
+# ==========================================================================
+def square_crop(img, frac=1.0):
+    """Center square, optionally only the middle `frac` of it."""
+    h, w = img.shape[:2]
+    s = max(1, int(min(h, w) * frac))
+    y, x = (h - s) // 2, (w - s) // 2
+    return img[y:y + s, x:x + s]
+
+
+def load_tile_images(path, cfg, bg):
+    """One source image -> list of BGR crops (more than one for bg='both')."""
+    img = load_photo(path)
+    if img is None or min(img.shape[:2]) < 8:
+        return []
+    return [square_crop(img, cfg["crop"])]
+
+
+def base_tiles(name, bg):
+    """32 px crops of every raw image, cached in tilesets/<name>/base_<bg>.npz.
+    Decoding thousands of photos is the slow part of a build, so it's done
+    once and shared by every tile size / grid."""
+    cfg = tilesets.SETS[name]
+    paths = tilesets.list_images(tilesets.ensure_raw(name))
+    cache = tilesets.ROOT / name / f"base_{bg}.npz"
+    if cache.exists():
+        data = np.load(cache)
+        if int(data["n_files"]) == len(paths):
+            return data["tiles"]
+    print(f"[{name}] cropping {len(paths)} images to {BASE}px ...")
+    tiles = []
+    for i, p in enumerate(paths, 1):
+        for crop in load_tile_images(p, cfg, bg):
+            tiles.append(cv2.resize(crop, (BASE, BASE), interpolation=cv2.INTER_AREA))
+        if i % 1000 == 0:
+            print(f"  {i}/{len(paths)}")
+    if not tiles:
+        sys.exit(f"No usable images for set '{name}'")
+    tiles = np.stack(tiles)
+    np.savez(cache, tiles=tiles, n_files=len(paths))
+    return tiles
+
+
+def subsample(tiles, n, seed=0):
+    if len(tiles) <= n:
+        return tiles
+    keep = np.sort(np.random.default_rng(seed).choice(len(tiles), n, replace=False))
+    return tiles[keep]
+
+
+def grid_descriptors(tiles, grid):
+    """Per-tile descriptor. grid 1 = just the mean Lab colour (v1)."""
+    return lab_means(tiles)
+
+
+def build_lut(means, k):
+    """32^3 RGB cells -> the K tiles with the closest mean colour (the
+    shortlist). Indexed lut[r, g, b, :]."""
+    v = (np.arange(LUT_LEVELS) + 0.5) * (256 / LUT_LEVELS)
+    r, g, b = np.meshgrid(v, v, v, indexing="ij")
+    cells = bgr_to_lab(np.stack([b, g, r], -1).reshape(-1, 3))
+    idx, _ = nearest_k(cells, means, k)
+    dtype = np.uint16 if len(means) < 65536 else np.uint32
+    return idx.reshape(LUT_LEVELS, LUT_LEVELS, LUT_LEVELS, -1).astype(dtype)
+
+
+def cmd_build(args):
+    for name in args.set:
+        cfg = tilesets.SETS[name] if name in tilesets.SETS else sys.exit(f"Unknown set {name}")
+        recolor = cfg["recolor"] if args.recolor is None else args.recolor
+        base = base_tiles(name, args.bg)
+        for tile in args.tile:
+            t0 = time.time()
+            tiles = resize_tiles(base, tile)
+            if recolor:
+                tiles = recolor_variants(tiles)
+            tiles = subsample(tiles, args.max_tiles)
+            means = lab_means(tiles)
+            desc = grid_descriptors(tiles, args.grid)
+            lut = build_lut(means, args.k)
+            out = tilesets.bank_path(name, tile, args.grid)
+            np.savez(out, tiles=tiles, means=means, desc=desc.astype(np.float32), lut=lut,
+                     tile=tile, grid=args.grid)
+            med, gap = gap_stats(means)
+            print(f"[{name}] {out.name}: {len(tiles)} tiles"
+                  f"{' (with hue/dark/grey variants)' if recolor else ''}, "
+                  f"colour coverage median dE {med:.1f}, {gap:.0f}% gap, "
+                  f"{time.time() - t0:.0f}s")
+
+
+# ==========================================================================
+# matching / rendering
+# ==========================================================================
+class Bank:
+    """One built tile set at one tile size."""
+
+    def __init__(self, path):
+        d = np.load(path)
+        self.name = Path(path).parent.name
+        self.tiles = np.ascontiguousarray(d["tiles"])
+        self.means = d["means"]
+        self.desc = d["desc"]
+        self.lut = d["lut"]
+        self.T, self.G = int(d["tile"]), int(d["grid"])
+        self.tile_bgr = self.tiles.reshape(len(self.tiles), -1, 3).mean(1).astype(np.float32)
+
+
+class Renderer:
+    STAGES = ("descriptors", "match", "compose")
+
+    def __init__(self, blend=0.0, correct=0.0):
+        self.blend, self.correct = blend, correct
+        self.qtab = (np.arange(256) * LUT_LEVELS // 256).astype(np.intp)
+        self.times = dict.fromkeys(self.STAGES, 0.0)
+
+    def render(self, frame, bank):
+        T = bank.T
+        rows, cols = frame.shape[0] // T, frame.shape[1] // T
+        frame = frame[:rows * T, :cols * T]
+        t0 = time.perf_counter()
+        small = cv2.resize(frame, (cols, rows), interpolation=cv2.INTER_AREA)
+        t1 = time.perf_counter()
+        q = self.qtab[small]
+        idx = bank.lut[q[..., 2], q[..., 1], q[..., 0], 0]
+        t2 = time.perf_counter()
+        out = self.compose(bank, idx, small)
+        t3 = time.perf_counter()
+        for k, dt in zip(self.STAGES, (t1 - t0, t2 - t1, t3 - t2)):
+            self.times[k] += dt
+        return out
+
+    def compose(self, bank, idx, small):
+        T = bank.T
+        rows, cols = idx.shape
+        out = bank.tiles[idx].transpose(0, 2, 1, 3, 4).reshape(rows * T, cols * T, 3)
+        size = (cols * T, rows * T)
+        if self.correct > 0:      # shift tiles toward the patch colour, keep texture
+            shift = (small - bank.tile_bgr[idx]) * self.correct
+            up = lambda a: cv2.resize(np.clip(a, 0, 255).astype(np.uint8), size,
+                                      interpolation=cv2.INTER_NEAREST)
+            out = cv2.subtract(cv2.add(out, up(shift)), up(-shift))
+        if self.blend > 0:
+            true = cv2.resize(small, size, interpolation=cv2.INTER_NEAREST)
+            out = cv2.addWeighted(out, 1 - self.blend, true, self.blend, 0)
+        return out
+
+
+def load_bank(args, name=None):
+    path = tilesets.bank_path(name or args.set, args.tile, args.grid)
+    if not path.exists():
+        sys.exit(f"{path} not built yet: python3 mosaic.py build --set {name or args.set} "
+                 f"--tile {args.tile} --grid {args.grid}")
+    return Bank(path)
+
+
+# ==========================================================================
+# image / run
+# ==========================================================================
+def cmd_image(args):
+    img = cv2.imdecode(np.fromfile(args.image, np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        sys.exit(f"Can't read {args.image}")
+    img = orient(img, args.rotate, args.hflip)
+    bank = load_bank(args)
+    r = Renderer(args.blend, args.correct)
+    t0 = time.perf_counter()
+    out = r.render(img, bank)
+    dt = time.perf_counter() - t0
+    stem = Path(args.image).with_suffix("")
+    dest = args.out or f"{stem}_{bank.name}_t{bank.T}_g{bank.G}.png"
+    cv2.imwrite(str(dest), out)
+    print(f"{out.shape[1]}x{out.shape[0]} in {dt * 1000:.0f} ms -> {dest}")
+
+
+def open_source(args):
+    size = tuple(int(v) for v in args.res.lower().split("x"))
+    if args.source == "picam":
+        return PiCamSource(size, args.rotate, args.hflip)
+    return CvSource(args.source, size, args.rotate, args.hflip)
+
+
+def open_sink(args):
+    if args.display == "tv":
+        return TvSink(fullscreen=not args.windowed)
+    if args.display == "stream":
+        return MjpegSink(args.port, args.quality)
+    return None
+
+
+def cmd_run(args):
+    bank = load_bank(args)
+    r = Renderer(args.blend, args.correct)
+    src, sink = open_source(args), open_sink(args)
+    print(f"Live: set {bank.name}, {bank.T}px tiles, grid {bank.G}. Ctrl+C to stop.")
+    frames, t_rep = 0, time.perf_counter()
+    try:
+        while True:
+            frame = src.read()
+            if frame is None:
+                break
+            out = r.render(frame, bank)
+            if sink and not sink.show(out):
+                break
+            frames += 1
+            now = time.perf_counter()
+            if now - t_rep >= args.stats_every:
+                print(f"{frames / (now - t_rep):5.1f} fps", flush=True)
+                frames, t_rep = 0, now
+    except KeyboardInterrupt:
+        pass
+    finally:
+        src.close()
+        if sink:
+            sink.close()
+
+
+# ==========================================================================
+# CLI
+# ==========================================================================
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    b = sub.add_parser("build", help="download (if needed) and build tile banks")
+    b.add_argument("--set", nargs="+", default=["flowers"], help=f"one or more of {list(tilesets.SETS)}")
+    b.add_argument("--tile", type=int, nargs="+", default=[16], help="tile sizes, e.g. 8 16 32")
+    b.add_argument("--grid", type=int, default=1, choices=(1,), help="descriptor grid G")
+    b.add_argument("--k", type=int, default=32, help="shortlist size stored in the LUT")
+    b.add_argument("--max-tiles", type=int, default=40000, help="cap on tiles per bank")
+    b.add_argument("--recolor", action=argparse.BooleanOptionalAction, default=None,
+                   help="add hue-rotated/dark/grey variants (default: per set)")
+    b.add_argument("--bg", default="black", choices=("black",), help="background for transparent images")
+
+    def render_flags(p):
+        p.add_argument("--set", default="flowers")
+        p.add_argument("--tile", type=int, default=16)
+        p.add_argument("--grid", type=int, default=1, choices=(1,))
+        p.add_argument("--blend", type=float, default=0.0)
+        p.add_argument("--correct", type=float, default=0.0)
+        p.add_argument("--rotate", type=int, default=0, choices=(0, 90, 180, 270))
+        p.add_argument("--hflip", action="store_true")
+
+    i = sub.add_parser("image", help="mosaic a still image")
+    i.add_argument("image")
+    i.add_argument("--out")
+    render_flags(i)
+
+    r = sub.add_parser("run", help="live camera mosaic")
+    render_flags(r)
+    r.add_argument("--res", default="1280x960")
+    r.add_argument("--source", default="picam")
+    r.add_argument("--display", default="tv", choices=("tv", "stream", "none"))
+    r.add_argument("--windowed", action="store_true")
+    r.add_argument("--port", type=int, default=8080)
+    r.add_argument("--quality", type=int, default=80)
+    r.add_argument("--stats-every", type=float, default=3.0)
+
+    args = ap.parse_args(argv)
+    if getattr(args, "display", None) == "none":
+        args.display = None
+    {"build": cmd_build, "image": cmd_image, "run": cmd_run}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()
