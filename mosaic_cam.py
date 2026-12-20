@@ -210,6 +210,7 @@ class TvSink:
     def show(self, img):
         cv2.imshow(self.WIN, img)
         key = cv2.waitKey(1) & 0xFF
+        self.last_key = key if key != 255 else None   # for mosaic.py's live controls
         return key not in (ord("q"), 27)      # q / Esc quits (keyboard on the Pi)
 
     def close(self):

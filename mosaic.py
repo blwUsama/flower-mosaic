@@ -344,19 +344,154 @@ def open_sink(args):
     return None
 
 
+class TerminalKeys:
+    """Single key presses from the SSH terminal, without Enter (cbreak mode;
+    Ctrl+C still works). The same keys work in the TV window."""
+
+    def __init__(self):
+        self.fd = None
+        if not sys.stdin.isatty():
+            return
+        if sys.platform == "win32":
+            self.fd = "win"
+            return
+        import termios
+        import tty
+        self.fd = sys.stdin.fileno()
+        self.saved = termios.tcgetattr(self.fd)
+        tty.setcbreak(self.fd)
+
+    def read(self):
+        if self.fd is None:
+            return ""
+        if self.fd == "win":
+            import msvcrt
+            keys = ""
+            while msvcrt.kbhit():
+                keys += msvcrt.getwch()
+            return keys
+        import os
+        import select
+        if select.select([self.fd], [], [], 0)[0]:
+            return os.read(self.fd, 32).decode(errors="ignore")
+        return ""
+
+    def close(self):
+        if self.fd not in (None, "win"):
+            import termios
+            termios.tcsetattr(self.fd, termios.TCSADRAIN, self.saved)
+
+
+class Live:
+    """Live state + key handling. All built banks for the chosen grid are
+    preloaded so switching set / tile size is instant."""
+
+    HELP = "keys: 1-4 set  e edges  +/- tile size  b blend  s snapshot  q quit"
+
+    def __init__(self, args):
+        self.args = args
+        self.banks = {}
+        for name in tilesets.ORDER:
+            for path in sorted((tilesets.ROOT / name).glob(f"tiles_*_g{args.grid}.npz")):
+                bank = Bank(path)
+                self.banks[name, bank.T] = bank
+        if not self.banks:
+            sys.exit(f"No tile banks with grid {args.grid} built yet: "
+                     f"python3 mosaic.py build --set {args.set} --grid {args.grid}")
+        print("Loaded: " + ", ".join(f"{n} {t}px ({len(b.tiles)} tiles)"
+                                     for (n, t), b in self.banks.items()))
+        self.set = args.set if any(n == args.set for n, _ in self.banks) else next(iter(self.banks))[0]
+        self.tile = self.nearest_tile(args.tile)
+        self.edge_on_weight = args.edge_weight or 0.7
+        self.blend_on = args.blend or 0.4
+        self.r = Renderer(args.edge_weight, args.k, args.blend, args.correct)
+        self.osd, self.osd_until = "", 0.0
+
+    @property
+    def bank(self):
+        return self.banks[self.set, self.tile]
+
+    def sizes(self, name=None):
+        return sorted(t for n, t in self.banks if n == (name or self.set))
+
+    def nearest_tile(self, want):
+        return min(self.sizes(), key=lambda t: abs(t - want))
+
+    def status(self):
+        r = self.r
+        return (f"{self.set} {self.tile}px  edges {'on' if r.edge_weight > 0 else 'off'}"
+                f"  blend {r.blend:g}")
+
+    def say(self, msg):
+        print(msg, flush=True)
+        self.osd, self.osd_until = msg, time.perf_counter() + 2.5
+
+    def handle(self, key, frame, out):
+        """Returns False to quit."""
+        r = self.r
+        if key in ("q", "\x1b"):
+            return False
+        if key in "1234":
+            name = tilesets.ORDER[int(key) - 1]
+            if not self.sizes(name):
+                self.say(f"set '{name}' not built: python3 mosaic.py build --set {name} "
+                         f"--grid {self.args.grid}")
+                return True
+            self.set = name
+            self.tile = self.nearest_tile(self.tile)
+        elif key == "e":
+            r.edge_weight = 0.0 if r.edge_weight > 0 else self.edge_on_weight
+        elif key in "+=-_":
+            sizes = self.sizes()
+            i = sizes.index(self.tile) + (1 if key in "+=" else -1)
+            if not 0 <= i < len(sizes):
+                self.say(f"built tile sizes for {self.set}: {sizes}")
+                return True
+            self.tile = sizes[i]
+        elif key == "b":
+            r.blend = 0.0 if r.blend > 0 else self.blend_on
+        elif key == "s":
+            folder = Path(__file__).resolve().parent / "snapshots"
+            folder.mkdir(exist_ok=True)
+            stem = folder / time.strftime(f"%Y%m%d_%H%M%S_{self.set}_t{self.tile}")
+            cv2.imwrite(f"{stem}.png", out)
+            cv2.imwrite(f"{stem}_camera.jpg", frame)
+            self.say(f"snapshot -> {stem}.png")
+            return True
+        else:
+            return True
+        self.say(self.status())
+        return True
+
+    def overlay(self, out):
+        """Show the last status message on screen for a moment."""
+        if time.perf_counter() > self.osd_until:
+            return out
+        out = out.copy()
+        for color, thick in (((0, 0, 0), 5), ((255, 255, 255), 2)):
+            cv2.putText(out, self.osd, (12, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.9, color, thick)
+        return out
+
+
 def cmd_run(args):
-    bank = load_bank(args)
-    r = Renderer(args.edge_weight, args.k, args.blend, args.correct)
+    live = Live(args)
     src, sink = open_source(args), open_sink(args)
-    print(f"Live: set {bank.name}, {bank.T}px tiles, grid {bank.G}. Ctrl+C to stop.")
+    keys = TerminalKeys()
+    print(f"Live: {live.status()}, grid {args.grid}. {Live.HELP}")
     frames, t_rep = 0, time.perf_counter()
     try:
         while True:
             frame = src.read()
             if frame is None:
                 break
-            out = r.render(frame, bank)
-            if sink and not sink.show(out):
+            out = live.r.render(frame, live.bank)
+            pressed = keys.read()
+            if sink and getattr(sink, "last_key", None) is not None:
+                pressed += chr(sink.last_key)
+                sink.last_key = None
+            if not all(live.handle(k, frame, out) for k in pressed):
+                break
+            if sink and not sink.show(live.overlay(out)):
                 break
             frames += 1
             now = time.perf_counter()
@@ -366,6 +501,7 @@ def cmd_run(args):
     except KeyboardInterrupt:
         pass
     finally:
+        keys.close()
         src.close()
         if sink:
             sink.close()
