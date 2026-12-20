@@ -41,9 +41,10 @@ python3 mosaic_cam.py --display stream
 | flag | default | meaning |
 |---|---|---|
 | `--tile 8/16/32` | 16 | patch size in px (smaller = more detail, more flowers, slower) |
-| `--res WxH` | 640x480 | capture resolution |
+| `--res WxH` | 1280x960 | capture resolution (more pixels = more flowers = more detail) |
 | `--topk N` | 1 | choose randomly among the N near-equal best tiles (max 8) so flat areas don't repeat one flower |
-| `--blend 0..1` | 0 | mix in the patch's true colour, which hides colours that have no matching flower |
+| `--correct 0..1` | 0 | shift each tile's colour toward its patch; keeps the flower texture (costs a few ms/frame) |
+| `--blend 0..1` | 0 | mix in the patch's flat true colour (cruder than `--correct`) |
 | `--display tv/stream/none` | tv | output |
 | `--rotate 0/90/180/270`, `--hflip` | | camera orientation, clockwise. 180 and hflip are done in the camera hardware; 90/270 in software (portrait output) |
 | `--source` | picam | or a webcam index, a video file, or `tcp://<pi-ip>:8888` |

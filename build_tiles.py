@@ -88,11 +88,55 @@ def square_tile(img, size):
     return cv2.resize(img[y:y + s, x:x + s], (size, size), interpolation=cv2.INTER_AREA)
 
 
-def lab_means(tiles):
-    """Per-tile mean colour in Lab (convert every pixel, then average)."""
+def lab_means(tiles, chunk=2048):
+    """Per-tile mean colour in Lab (convert every pixel, then average).
+    Chunked so tens of thousands of tiles fit comfortably in the Pi's RAM."""
     n, t = tiles.shape[:2]
-    lab = bgr_to_lab(tiles.reshape(-1, 3))
-    return lab.reshape(n, t * t, 3).mean(1).astype(np.float32)
+    out = np.empty((n, 3), np.float32)
+    for s in range(0, n, chunk):
+        part = tiles[s:s + chunk]
+        out[s:s + len(part)] = bgr_to_lab(part.reshape(-1, 3)).reshape(len(part), t * t, 3).mean(1)
+    return out
+
+
+# --------------------------------------------------------------------------
+# Augmentation: fill the colours flowers don't come in
+# --------------------------------------------------------------------------
+def augment(tiles, hue_steps=6, seed=0):
+    """Real flower photos are mostly red/yellow/pink/white, so add variants:
+
+      * hue-rotated copies of every colourful tile (a red rose becomes a
+        blue, green, violet ... rose; texture and shading stay real)
+      * darkened copies (x0.3 and x0.55) of a random third each, for
+        shadows and dark shades of every hue
+      * grey versions at full, half and ~1/5 brightness, for neutrals
+        from white down to near-black
+    """
+    rng = np.random.default_rng(seed)
+    t = tiles.shape[1]
+    tall = lambda a: a.reshape(-1, t, 3)          # tile stack as one tall image
+    back = lambda a: a.reshape(-1, t, t, 3)
+    dim = lambda a, f: back(cv2.convertScaleAbs(tall(a), alpha=f))
+
+    lab = lab_means(tiles)
+    colourful = tiles[np.hypot(lab[:, 1], lab[:, 2]) > 15]
+    color = [tiles]
+    if hue_steps > 1 and len(colourful):
+        hsv = cv2.cvtColor(tall(colourful), cv2.COLOR_BGR2HSV)
+        for k in range(1, hue_steps):
+            h = hsv.copy()
+            h[..., 0] = (h[..., 0].astype(np.int16) + k * 180 // hue_steps) % 180
+            color.append(back(cv2.cvtColor(h, cv2.COLOR_HSV2BGR)))
+    color = np.concatenate(color)
+
+    perm = rng.permutation(len(color))
+    third = len(color) // 3
+    gray = back(cv2.cvtColor(cv2.cvtColor(tall(tiles), cv2.COLOR_BGR2GRAY),
+                             cv2.COLOR_GRAY2BGR))
+    return np.concatenate([color,
+                           dim(color[perm[:third]], 0.3),
+                           dim(color[perm[third:2 * third]], 0.55),
+                           gray, dim(gray, 0.5), dim(gray, 0.22)])
 
 
 # --------------------------------------------------------------------------
@@ -114,14 +158,22 @@ def bucket_names(bgr):
     return np.where(chroma < 12, np.array(NEUTRALS)[neut_i], np.array(HUES)[hue_i])
 
 
-def coverage_report(tiles, means, levels=16, gap=15.0):
-    """Sample a 16x16x16 RGB grid; for each sample find the closest tile
-    (delta-E in Lab). Big distances = colours the mosaic can't reproduce."""
+def sample_distances(means, levels=16):
+    """Sample a 16x16x16 RGB grid; delta-E from each sample to its closest tile."""
     v = (np.arange(levels) + 0.5) * (256 / levels)
     b, g, r = np.meshgrid(v, v, v, indexing="ij")
     samples = np.stack([b, g, r], -1).reshape(-1, 3)
-    _, d = nearest_k(bgr_to_lab(samples), means, 1)
-    d = d[:, 0]
+    return samples, nearest_k(bgr_to_lab(samples), means, 1)[1][:, 0]
+
+
+def gap_stats(means, gap=15.0):
+    d = sample_distances(means)[1]
+    return np.median(d), 100 * (d > gap).mean()
+
+
+def coverage_report(tiles, means, gap=15.0):
+    """Big distances = colours the mosaic can't reproduce."""
+    samples, d = sample_distances(means)
     names = bucket_names(samples)
     tile_names = bucket_names(tiles.reshape(len(tiles), -1, 3).mean(1))
 
@@ -142,7 +194,7 @@ def coverage_report(tiles, means, levels=16, gap=15.0):
           f"{100 * (d > gap).mean():.0f}% of colour space is a gap.")
     if gaps:
         print("Weak regions: " + ", ".join(gaps) +
-              ".  Add photos with these colours to tiles_raw/, or use --blend.")
+              ".  Add photos with these colours to tiles_raw/, or use --correct.")
 
 
 # --------------------------------------------------------------------------
@@ -153,6 +205,9 @@ def main():
     ap.add_argument("--out", default="tiles.npz")
     ap.add_argument("--tile", type=int, default=32, help="stored tile size in px")
     ap.add_argument("--max", type=int, default=0, help="use at most N photos (0 = all)")
+    ap.add_argument("--hue-steps", type=int, default=6,
+                    help="hue-rotated copies around the colour wheel, plus dark/grey "
+                         "variants (0 = photos only, no variants)")
     ap.add_argument("--download", action="store_true",
                     help="download the TensorFlow flower_photos set into --src first")
     args = ap.parse_args()
@@ -179,11 +234,19 @@ def main():
         if i % 500 == 0:
             print(f"  {i}/{len(paths)}")
     tiles = np.stack(tiles)
+    n_photos = len(tiles)
+    if args.hue_steps > 0:
+        before = lab_means(tiles)
+        tiles = augment(tiles, args.hue_steps)
     means = lab_means(tiles)
     np.savez_compressed(args.out, tiles=tiles, means=means)
-    print(f"Saved {len(tiles)} tiles to {args.out} "
-          f"({bad} unreadable skipped) in {time.time() - t0:.1f}s")
+    print(f"Saved {len(tiles)} tiles ({n_photos} photos"
+          + (" + hue/dark/grey variants" if args.hue_steps > 0 else "")
+          + f") to {args.out}, {bad} unreadable skipped, {time.time() - t0:.1f}s")
 
+    if args.hue_steps > 0:
+        med, pct = gap_stats(before)
+        print(f"\nPhotos alone: median delta-E {med:.1f}, {pct:.0f}% of colour space is a gap")
     coverage_report(tiles, means)
 
 
