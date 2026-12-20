@@ -24,9 +24,11 @@ COMMONS_API = "https://commons.wikimedia.org/w/api.php"
 THUMB_WIDTH = 250            # a standard Commons thumbnail size (served from cache)
 
 
-def _get(url, tries=5):
-    """HTTP GET with backoff on rate limiting / transient errors."""
+def _get(url, tries=8):
+    """HTTP GET with backoff on rate limiting / transient errors. On 429
+    (too many requests) it waits as long as the server's Retry-After says."""
     for attempt in range(tries):
+        wait = min(60, 2 * 2 ** attempt)
         try:
             req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
             with urllib.request.urlopen(req, timeout=30) as r:
@@ -34,10 +36,61 @@ def _get(url, tries=5):
         except urllib.error.HTTPError as e:
             if e.code not in (429, 500, 502, 503, 504) or attempt == tries - 1:
                 raise
+            retry_after = e.headers.get("Retry-After", "")
+            if retry_after.isdigit():
+                wait = max(wait, min(300, int(retry_after)))
         except urllib.error.URLError:
             if attempt == tries - 1:
                 raise
-        time.sleep(2 * 2 ** attempt)
+        time.sleep(wait)
+
+
+def _api(params):
+    """One Commons API call, paced to about one per second."""
+    time.sleep(1.0)
+    return json.loads(_get(COMMONS_API + "?" + urllib.parse.urlencode(params)))
+
+
+def _file_item(page):
+    info = (page.get("imageinfo") or [{}])[0]
+    if info.get("mime") not in ("image/jpeg", "image/png") or "thumburl" not in info:
+        return None
+    meta = info.get("extmetadata", {})
+    return dict(title=page["title"], thumb=info["thumburl"], page=info.get("descriptionurl", ""),
+                licence=_plain(meta.get("LicenseShortName", {}).get("value")),
+                artist=_plain(meta.get("Artist", {}).get("value"))[:120])
+
+
+def commons_category(category, limit, max_depth=2):
+    """Yield file dicts from a Commons category and its subcategories
+    (breadth-first, up to max_depth levels down). Category listings come from
+    the database, not the search engine, so they work when search is busy."""
+    queue, seen_cats, got = [(category, 0)], {category}, 0
+    while queue and got < limit:
+        cat, depth = queue.pop(0)
+        cont = {}
+        while got < limit:
+            data = _api(dict(action="query", format="json", generator="categorymembers",
+                             gcmtitle=cat, gcmtype="file", gcmlimit=50, prop="imageinfo",
+                             iiprop="url|mime|extmetadata", iiurlwidth=THUMB_WIDTH,
+                             iiextmetadatafilter="LicenseShortName|Artist", **cont))
+            for p in data.get("query", {}).get("pages", {}).values():
+                item = _file_item(p)
+                if item:
+                    yield item
+                    got += 1
+                    if got >= limit:
+                        return
+            cont = {k: v for k, v in data.get("continue", {}).items() if k == "gcmcontinue"}
+            if not cont:
+                break
+        if depth < max_depth:
+            data = _api(dict(action="query", format="json", list="categorymembers",
+                             cmtitle=cat, cmtype="subcat", cmlimit=50))
+            for c in data.get("query", {}).get("categorymembers", []):
+                if c["title"] not in seen_cats:
+                    seen_cats.add(c["title"])
+                    queue.append((c["title"], depth + 1))
 
 
 def _plain(text):
@@ -80,36 +133,42 @@ def commons_search(query, limit):
             return
 
 
-def fetch_commons(queries, dest: Path, per_query=200, workers=4):
-    """Search Commons for each query, download thumbnails, record credits.
-    Returns the queries that failed (re-running only fetches what's missing)."""
+def fetch_commons(queries, dest: Path, per_query=200, workers=2):
+    """For each query ('Category:Name' = browse that category tree, anything
+    else = full-text search), collect files, download thumbnails, record
+    credits. Returns the queries that failed; re-running only fetches what's
+    missing."""
     dest.mkdir(parents=True, exist_ok=True)
     seen, todo, failed = set(), [], []
     for q in queries:
         n = 0
         try:
-            results = list(commons_search(q, per_query))
-        except RuntimeError as e:
-            print(f"  '{q}': search failed ({e}), will retry on the next build")
+            if q.startswith("Category:"):
+                results = list(commons_category(q, per_query))
+            else:
+                results = list(commons_search(q, per_query))
+        except (RuntimeError, urllib.error.URLError) as e:
+            print(f"  '{q}': failed ({e}), will retry on the next build", flush=True)
             failed.append(q)
             continue
         for item in results:
             if item["title"] in seen:
                 continue
             seen.add(item["title"])
-            slug = re.sub(r"[^a-z0-9]+", "_", q.lower()).strip("_")
+            slug = re.sub(r"[^a-z0-9]+", "_", q.lower().replace("category:", "")).strip("_")
             ext = ".png" if item["thumb"].split("?")[0].lower().endswith(".png") else ".jpg"
             # named by the Commons title, so re-runs find the same file again
             item["file"] = f"{slug}/{hashlib.md5(item['title'].encode()).hexdigest()[:12]}{ext}"
             todo.append(item)
             n += 1
-        print(f"  '{q}': {n} files")
+        print(f"  '{q}': {n} files", flush=True)
 
     def download(item):
         target = dest / item["file"]
         if target.exists():
             return item
         try:
+            time.sleep(0.2)
             data = _get(item["thumb"])
         except Exception as e:                 # one bad file shouldn't stop the deck
             print(f"  skip {item['title']}: {e}")
@@ -125,7 +184,7 @@ def fetch_commons(queries, dest: Path, per_query=200, workers=4):
             if item:
                 done.append(item)
             if i % 250 == 0:
-                print(f"    {i}/{len(todo)}")
+                print(f"    {i}/{len(todo)}", flush=True)
     credits = dest / "CREDITS.tsv"
     old = credits.read_text(encoding="utf-8").splitlines()[1:] if credits.exists() else []
     with open(credits, "w", encoding="utf-8") as f:

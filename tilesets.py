@@ -17,9 +17,11 @@ from pathlib import Path, PurePosixPath
 ROOT = Path(os.environ.get("MOSAIC_TILESETS") or Path(__file__).resolve().parent / "tilesets")
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
 
-def commons(*queries, per_query=300):
-    return dict(key="commons", kind="commons", queries=list(queries), per_query=per_query,
-                size=f"~{len(queries) * per_query} small thumbnails")
+def commons(*categories, per_query=250):
+    """A Commons deck: browse these categories (and 2 levels of subcategories)."""
+    queries = [f"Category:{c}" for c in categories]
+    return dict(key="commons", kind="commons", queries=queries, per_query=per_query,
+                size=f"up to {len(queries) * per_query} small thumbnails")
 
 
 COMMONS_LICENCE = "free licences (CC BY / CC BY-SA / public domain), per file in raw/CREDITS.tsv"
@@ -34,10 +36,7 @@ SETS = {
                 "Oxford 102: no licence stated, research/personal use",
         crop=1.0, recolor=True, rotate=True),
     "creepy": dict(
-        sources=[commons("vintage halloween costume", "antique doll", "porcelain doll", "doll head",
-                         "mannequin", "gas mask", "carnival mask", "venetian mask", "scarecrow",
-                         "ventriloquist dummy", "abandoned asylum", "taxidermy", "marionette",
-                         "plague doctor mask")],
+        sources=[commons("Halloween costumes", "Antique dolls", "Porcelain dolls", "Mannequins", "Gas masks", "Carnival masks", "Masks", "Death masks", "Plague doctors", "Scarecrows", "Ventriloquist dummies", "Marionettes", "Taxidermy", "Abandoned hospitals")],
         licence=COMMONS_LICENCE, crop=1.0, recolor=True, rotate=True),
     "puzzle": dict(
         sources=[dict(key="pieces", kind="puzzle", from_set="flowers", n=8000, size="generated")],
@@ -49,25 +48,16 @@ SETS = {
         licence="DTD (Cimpoi et al. CVPR 2014): 'made available ... for research purposes'",
         crop=0.5, recolor=True, rotate=True),   # crop: keep texture detail visible
     "paintings": dict(
-        sources=[commons("oil painting portrait", "portrait painting 17th century", "landscape painting",
-                         "still life painting", "genre painting", "history painting", "ukiyo-e",
-                         "impressionist painting", "expressionist painting", "illuminated manuscript",
-                         "fresco", "symbolist painting")],
+        sources=[commons("Portrait paintings", "Landscape paintings", "Genre paintings", "Baroque paintings", "Impressionist paintings", "Expressionist paintings", "Symbolist paintings", "Ukiyo-e", "Illuminated manuscripts", "Frescos")],
         licence=COMMONS_LICENCE, crop=1.0, recolor=True, rotate=True),
     "glass": dict(
-        sources=[commons("stained glass window", "stained glass detail", "stained glass panel",
-                         "rose window", "Tiffany glass", "stained glass saint", "leaded glass",
-                         "church window", "stained glass art nouveau", "glass mosaic")],
+        sources=[commons("Stained glass", "Rose windows", "Tiffany glass", "Glass mosaics", per_query=700)],
         licence=COMMONS_LICENCE, crop=1.0, recolor=True, rotate=True),
     "bugs": dict(
-        sources=[commons("jewel beetle", "beetle macro", "butterfly macro", "butterfly wing",
-                         "moth macro", "dragonfly macro", "caterpillar macro", "insect macro",
-                         "shield bug", "weevil", "longhorn beetle", "cicada")],
+        sources=[commons("Buprestidae", "Butterflies", "Moths", "Odonata", "Caterpillars", "Pentatomidae", "Curculionidae", "Cerambycidae", "Cicadidae", "Coccinellidae", "Scarabaeidae", "Chrysomelidae")],
         licence=COMMONS_LICENCE, crop=1.0, recolor=True, rotate=True),
     "minerals": dict(
-        sources=[commons("mineral specimen", "crystal cluster", "geode", "agate", "malachite", "opal",
-                         "amethyst crystal", "fluorite", "pyrite", "azurite", "tourmaline",
-                         "labradorite")],
+        sources=[commons("Geodes", "Agate", "Malachite", "Opal", "Amethyst", "Fluorite", "Pyrite", "Azurite", "Tourmaline", "Labradorite", "Quartz", "Crystals", "Minerals")],
         licence=COMMONS_LICENCE, crop=1.0, recolor=True, rotate=True),
     "emoji": dict(
         sources=[dict(key="main", kind="zip", size="~8 MB",
