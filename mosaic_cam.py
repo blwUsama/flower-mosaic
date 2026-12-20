@@ -2,6 +2,7 @@
 """Step 3+4: turn images into flower photomosaics.
 
     python3 mosaic_cam.py --image test.jpg          # still photo -> test_mosaic.png
+    python3 mosaic_cam.py                           # live camera, fullscreen on the TV
 
 How one frame becomes a mosaic (all numpy, no per-patch Python loops):
   1. crop the frame to a whole number of TILE x TILE patches
@@ -84,6 +85,166 @@ def orient(img, rotate, hflip):
     return img
 
 
+# --------------------------------------------------------------------------
+# Sources
+# --------------------------------------------------------------------------
+class PiCamSource:
+    """Pi camera via picamera2. "RGB888" in picamera2 is laid out [B, G, R]
+    per pixel, which is exactly OpenCV's BGR, so frames need no conversion.
+    Rotation/flip happen in the camera pipeline (free): 180 deg = h+v flip."""
+
+    def __init__(self, size, rotate, hflip):
+        from picamera2 import Picamera2
+        from libcamera import Transform
+        rot = rotate == 180
+        self.cam = Picamera2()
+        cfg = self.cam.create_video_configuration(
+            main={"size": size, "format": "RGB888"},
+            transform=Transform(hflip=int(hflip != rot), vflip=int(rot)),
+            buffer_count=4,
+            controls={"FrameRate": 30},
+        )
+        self.cam.configure(cfg)
+        self.cam.start()
+
+    def read(self):
+        return self.cam.capture_array("main")
+
+    def close(self):
+        self.cam.stop()
+        self.cam.close()
+
+
+class CvSource:
+    """Any OpenCV source: a webcam index, a video file, or a network stream
+    such as tcp://<pi-ip>:8888 from rpicam-vid (the 'laptop does the work'
+    fallback)."""
+
+    def __init__(self, spec, size, rotate, hflip):
+        self.cap = cv2.VideoCapture(int(spec) if spec.isdigit() else spec)
+        if not self.cap.isOpened():
+            sys.exit(f"Can't open source {spec}")
+        if spec.isdigit():
+            self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, size[0])
+            self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, size[1])
+        self.size, self.rotate, self.hflip = size, rotate, hflip
+
+    def read(self):
+        ok, frame = self.cap.read()
+        if not ok:
+            return None
+        if frame.shape[1::-1] != self.size:
+            frame = cv2.resize(frame, self.size, interpolation=cv2.INTER_AREA)
+        return orient(frame, self.rotate, self.hflip)
+
+    def close(self):
+        self.cap.release()
+
+
+# --------------------------------------------------------------------------
+# Outputs
+# --------------------------------------------------------------------------
+def ensure_desktop_env():
+    """Over SSH there's no DISPLAY / WAYLAND_DISPLAY, so a window would have
+    nowhere to go. Point it at the Pi's own desktop session: the labwc
+    Wayland socket (wayland-0) plus XWayland on :0. Qt/GTK pick whichever
+    they support."""
+    import os
+    if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+        return
+    os.environ.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    os.environ["WAYLAND_DISPLAY"] = "wayland-0"
+    os.environ["DISPLAY"] = ":0"
+    print("No display in this shell (SSH?): using the Pi desktop "
+          "(WAYLAND_DISPLAY=wayland-0, DISPLAY=:0)")
+
+
+class TvSink:
+    """Fullscreen OpenCV window on the Pi's desktop (the HDMI TV)."""
+    WIN = "flower mosaic"
+
+    def __init__(self, fullscreen=True):
+        ensure_desktop_env()
+        # GUI_NORMAL hides the Qt toolbar; the window keeps the aspect ratio
+        cv2.namedWindow(self.WIN, cv2.WINDOW_NORMAL | cv2.WINDOW_GUI_NORMAL)
+        cv2.moveWindow(self.WIN, 0, 0)   # first monitor
+        if fullscreen:
+            cv2.setWindowProperty(self.WIN, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+
+    def show(self, img):
+        cv2.imshow(self.WIN, img)
+        key = cv2.waitKey(1) & 0xFF
+        return key not in (ord("q"), 27)      # q / Esc quits (keyboard on the Pi)
+
+    def close(self):
+        cv2.destroyAllWindows()
+
+
+def open_sink(args):
+    if args.display == "tv":
+        return TvSink(fullscreen=not args.windowed)
+    return None
+
+
+# --------------------------------------------------------------------------
+# Runners
+# --------------------------------------------------------------------------
+def run_live(args, mosaic):
+    size = tuple(int(v) for v in args.res.lower().split("x"))
+    if args.source == "picam":
+        src = PiCamSource(size, args.rotate, args.hflip)
+    else:
+        src = CvSource(args.source, size, args.rotate, args.hflip)
+    sink = open_sink(args)
+    print(f"Live: {size[0]}x{size[1]}, {args.tile}px tiles, topk {mosaic.topk}, "
+          f"blend {mosaic.blend}, output {args.display}.  Ctrl+C to stop.")
+
+    t_cap = t_out = 0.0
+    frames, t_report = 0, time.perf_counter()
+    try:
+        while True:
+            t0 = time.perf_counter()
+            frame = src.read()
+            if frame is None:
+                print("Source ended")
+                break
+            t1 = time.perf_counter()
+            out = mosaic.render(frame)
+            t2 = time.perf_counter()
+            if sink and not sink.show(out):
+                break
+            t3 = time.perf_counter()
+            t_cap += t1 - t0
+            t_out += t3 - t2
+            frames += 1
+
+            now = time.perf_counter()
+            if now - t_report >= args.stats_every:
+                ms = lambda v: f"{1000 * v / frames:5.1f}"
+                print(f"{frames / (now - t_report):5.1f} fps | ms/frame: capture {ms(t_cap)}  "
+                      + "  ".join(f"{k} {ms(v)}" for k, v in mosaic.times.items())
+                      + f"  output {ms(t_out)}", flush=True)
+                frames, t_report, t_cap, t_out = 0, now, 0.0, 0.0
+                mosaic.times = dict.fromkeys(mosaic.STAGES, 0.0)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        src.close()
+        if sink:
+            sink.close()
+
+
+def hold(sink, img):
+    """Keep showing a still image until q/Esc (TV) or Ctrl+C."""
+    print("Showing the mosaic; q/Esc on the Pi or Ctrl+C here to quit.")
+    try:
+        while sink.show(img):
+            time.sleep(0.05)
+    except KeyboardInterrupt:
+        pass
+    sink.close()
+
+
 def run_image(args, mosaic):
     img = cv2.imdecode(np.fromfile(args.image, np.uint8), cv2.IMREAD_COLOR)
     if img is None:
@@ -98,6 +259,8 @@ def run_image(args, mosaic):
           f"in {dt * 1000:.1f} ms  "
           + "  ".join(f"{k} {v * 1000:.1f}" for k, v in mosaic.times.items())
           + f"  -> {dest}")
+    if args.display:
+        hold(open_sink(args), out)
 
 
 def parse_args(argv=None):
@@ -113,7 +276,19 @@ def parse_args(argv=None):
                     help="0..1, mix in the patch's true colour to hide colour gaps")
     ap.add_argument("--rotate", type=int, default=0, choices=(0, 180))
     ap.add_argument("--hflip", action="store_true")
-    return ap.parse_args(argv)
+    ap.add_argument("--res", default="640x480", help="capture resolution WxH")
+    ap.add_argument("--source", default="picam",
+                    help="'picam', a webcam index, a file, or e.g. tcp://<pi-ip>:8888")
+    ap.add_argument("--display", choices=("tv", "none"),
+                    help="output (live default: tv; --image default: only save the file)")
+    ap.add_argument("--windowed", action="store_true", help="tv: window instead of fullscreen")
+    ap.add_argument("--stats-every", type=float, default=2.0, help="seconds between fps lines")
+    args = ap.parse_args(argv)
+    if args.display == "none":
+        args.display = None
+    elif args.display is None and not args.image:
+        args.display = "tv"
+    return args
 
 
 def main():
@@ -121,6 +296,8 @@ def main():
     mosaic = Mosaic(args.tiles, args.lut, args.tile, args.topk, args.blend)
     if args.image:
         run_image(args, mosaic)
+    else:
+        run_live(args, mosaic)
 
 
 if __name__ == "__main__":
