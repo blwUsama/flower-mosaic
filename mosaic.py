@@ -217,8 +217,10 @@ class Bank:
 class Renderer:
     STAGES = ("descriptors", "match", "compose")
 
-    def __init__(self, edge_weight=0.7, k=32, blend=0.0, correct=0.0):
+    def __init__(self, edge_weight=0.7, k=32, blend=0.0, correct=0.0, match_every=1):
         self.edge_weight, self.k = edge_weight, k
+        self.match_every, self.frame_no = max(1, match_every), 0
+        self._last_key = self._last_idx = None
         self.blend, self.correct = blend, correct
         self.qtab = (np.arange(256) * LUT_LEVELS // 256).astype(np.intp)
         self.times = dict.fromkeys(self.STAGES, 0.0)
@@ -230,7 +232,15 @@ class Renderer:
         t0 = time.perf_counter()
         small, pdesc = self.describe(frame, rows, cols, bank.G)
         t1 = time.perf_counter()
-        idx = self.match(bank, small, pdesc)
+        # --match-every N: reuse the previous tile choice for N-1 frames
+        # (colour correction/blend still follow every frame)
+        key = (id(bank), small.shape, self.edge_weight, self.k)
+        self.frame_no += 1
+        if key == self._last_key and self.frame_no % self.match_every:
+            idx = self._last_idx
+        else:
+            idx = self.match(bank, small, pdesc)
+            self._last_key, self._last_idx = key, idx
         t2 = time.perf_counter()
         out = self.compose(bank, idx, small)
         t3 = time.perf_counter()
@@ -404,7 +414,7 @@ class Live:
         self.tile = self.nearest_tile(args.tile)
         self.edge_on_weight = args.edge_weight or 0.7
         self.blend_on = args.blend or 0.4
-        self.r = Renderer(args.edge_weight, args.k, args.blend, args.correct)
+        self.r = Renderer(args.edge_weight, args.k, args.blend, args.correct, args.match_every)
         self.osd, self.osd_until = "", 0.0
 
     @property
@@ -479,11 +489,15 @@ def cmd_run(args):
     keys = TerminalKeys()
     print(f"Live: {live.status()}, grid {args.grid}. {Live.HELP}")
     frames, t_rep = 0, time.perf_counter()
+    t_cap = t_disp = 0.0
     try:
         while True:
+            t0 = time.perf_counter()
             frame = src.read()
             if frame is None:
                 break
+            t1 = time.perf_counter()
+            t_cap += t1 - t0
             out = live.r.render(frame, live.bank)
             pressed = keys.read()
             if sink and getattr(sink, "last_key", None) is not None:
@@ -491,13 +505,22 @@ def cmd_run(args):
                 sink.last_key = None
             if not all(live.handle(k, frame, out) for k in pressed):
                 break
+            t2 = time.perf_counter()
             if sink and not sink.show(live.overlay(out)):
                 break
+            t_disp += time.perf_counter() - t2
             frames += 1
             now = time.perf_counter()
             if now - t_rep >= args.stats_every:
-                print(f"{frames / (now - t_rep):5.1f} fps", flush=True)
-                frames, t_rep = 0, now
+                # ms per frame for each stage. 'capture' includes waiting for
+                # the camera's next frame, so a big capture with small
+                # everything-else means the camera frame rate is the limit.
+                ms = lambda v: f"{1000 * v / frames:5.1f}"
+                parts = [("capture", t_cap)] + list(live.r.times.items()) + [("display", t_disp)]
+                print(f"{frames / (now - t_rep):5.1f} fps | ms/frame: "
+                      + "  ".join(f"{name} {ms(v)}" for name, v in parts), flush=True)
+                frames, t_rep, t_cap, t_disp = 0, now, 0.0, 0.0
+                live.r.times = dict.fromkeys(Renderer.STAGES, 0.0)
     except KeyboardInterrupt:
         pass
     finally:
@@ -559,7 +582,9 @@ def main(argv=None):
     r.add_argument("--windowed", action="store_true")
     r.add_argument("--port", type=int, default=8080)
     r.add_argument("--quality", type=int, default=80)
-    r.add_argument("--stats-every", type=float, default=3.0)
+    r.add_argument("--stats-every", type=float, default=3.0, help="seconds between timing lines")
+    r.add_argument("--match-every", type=int, default=1,
+                   help="re-match tiles only every N frames (speed fallback)")
 
     args = ap.parse_args(argv)
     if getattr(args, "display", None) == "none":
