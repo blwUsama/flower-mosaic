@@ -1,0 +1,5 @@
+# Laptop / non-Pi use only (e.g. the --source tcp://<pi-ip>:8888 fallback).
+# On the Raspberry Pi use apt instead, so picamera2 matches the system libcamera:
+#   sudo apt install -y python3-picamera2 python3-opencv python3-numpy
+numpy
+opencv-python
