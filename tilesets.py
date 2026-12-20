@@ -55,18 +55,23 @@ def ensure_raw(name):
     if name not in SETS:
         sys.exit(f"Unknown set '{name}'. Known: {', '.join(SETS)}")
     cfg, raw = SETS[name], raw_dir(name)
-    if list_images(raw):
+    done = raw / ".complete"          # written after a full download
+    if list_images(raw) and (done.exists() or not cfg["url"]):
         return raw
     raw.mkdir(parents=True, exist_ok=True)
     legacy = Path(__file__).resolve().parent / "tiles_raw" / "flower_photos"
     if name == "flowers" and legacy.is_dir():          # reuse the v1 download
         legacy.rename(raw / "flower_photos")
+        done.touch()
         print(f"Moved v1 photos {legacy} -> {raw / 'flower_photos'}")
         return raw
     if not cfg["url"]:
         sys.exit(f"Put your photos in {raw}/ and run build again.")
     print(f"Downloading set '{name}' ({cfg['size']}) - licence: {cfg['licence']}")
+    if list_images(raw):
+        print("Previous download was interrupted, starting it again.")
     fetch(cfg["url"], cfg["fmt"], raw)
+    done.touch()
     return raw
 
 
