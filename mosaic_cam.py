@@ -25,12 +25,28 @@ import cv2
 from mosaic_common import resize_tiles
 
 
+def load_tiles_cached(tiles_path, tile):
+    """Unpacking + resizing tens of thousands of tiles is slow on a Pi, so the
+    resized stack is cached as tiles_<size>.cache.npy (plain .npy loads in
+    well under a second). The cache is rebuilt whenever tiles.npz is newer."""
+    src = Path(tiles_path)
+    cache = src.with_name(f"{src.stem}_{tile}.cache.npy")
+    if cache.exists() and cache.stat().st_mtime >= src.stat().st_mtime:
+        return np.load(cache)
+    print(f"Preparing {tile}px tiles (first run only) ...")
+    tiles = np.ascontiguousarray(resize_tiles(np.load(src)["tiles"], tile))
+    np.save(cache, tiles)
+    return tiles
+
+
 class Mosaic:
     STAGES = ("means", "lookup", "compose")
 
-    def __init__(self, tiles_path, lut_path, tile=16, topk=1, blend=0.0, seed=0):
-        data = np.load(tiles_path)
-        self.tiles = np.ascontiguousarray(resize_tiles(data["tiles"], tile))
+    def __init__(self, tiles_path, lut_path, tile=16, topk=1, blend=0.0, correct=0.0, seed=0):
+        self.tiles = load_tiles_cached(tiles_path, tile)
+        self.correct = float(np.clip(correct, 0, 1))
+        # mean BGR of each tile, for --correct
+        self.tile_bgr = self.tiles.reshape(len(self.tiles), -1, 3).mean(1).astype(np.float32)
         self.lut = np.load(lut_path)
         if self.lut.max() >= len(self.tiles):
             sys.exit(f"{lut_path} doesn't match {tiles_path}: rerun build_lut.py")
@@ -67,6 +83,15 @@ class Mosaic:
         t2 = time.perf_counter()
 
         out = self.tiles[idx].transpose(0, 2, 1, 3, 4).reshape(rows * T, cols * T, 3)
+        if self.correct > 0:
+            # Shift every tile by (patch colour - tile colour) * correct. The
+            # shift is split into +/- uint8 parts so OpenCV's fast saturating
+            # add/subtract do the work; the flower texture stays intact.
+            shift = (small - self.tile_bgr[idx]) * self.correct
+            size = (cols * T, rows * T)
+            up = lambda a: cv2.resize(np.clip(a, 0, 255).astype(np.uint8), size,
+                                      interpolation=cv2.INTER_NEAREST)
+            out = cv2.subtract(cv2.add(out, up(shift)), up(-shift))
         if self.blend > 0:
             true = cv2.resize(small, (cols * T, rows * T), interpolation=cv2.INTER_NEAREST)
             out = cv2.addWeighted(out, 1 - self.blend, true, self.blend, 0)
@@ -384,10 +409,12 @@ def parse_args(argv=None):
     ap.add_argument("--topk", type=int, default=1, help="tile randomness (1 = off, max 8)")
     ap.add_argument("--blend", type=float, default=0.0,
                     help="0..1, mix in the patch's true colour to hide colour gaps")
+    ap.add_argument("--correct", type=float, default=0.0,
+                    help="0..1, shift each tile's colour toward its patch (keeps texture)")
     ap.add_argument("--rotate", type=int, default=0, choices=(0, 90, 180, 270),
                     help="clockwise degrees; 90/270 are done in software")
     ap.add_argument("--hflip", action="store_true")
-    ap.add_argument("--res", default="640x480", help="capture resolution WxH")
+    ap.add_argument("--res", default="1280x960", help="capture resolution WxH")
     ap.add_argument("--source", default="picam",
                     help="'picam', a webcam index, a file, or e.g. tcp://<pi-ip>:8888")
     ap.add_argument("--display", choices=("tv", "stream", "none"),
@@ -406,7 +433,7 @@ def parse_args(argv=None):
 
 def main():
     args = parse_args()
-    mosaic = Mosaic(args.tiles, args.lut, args.tile, args.topk, args.blend)
+    mosaic = Mosaic(args.tiles, args.lut, args.tile, args.topk, args.blend, args.correct)
     if args.image:
         run_image(args, mosaic)
     else:
