@@ -186,6 +186,8 @@ def ensure_desktop_env():
     Wayland socket (wayland-0) plus XWayland on :0. Qt/GTK pick whichever
     they support."""
     import os
+    if not sys.platform.startswith("linux"):       # Windows/macOS: native windows
+        return
     if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
         return
     os.environ.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
