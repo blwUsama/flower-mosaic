@@ -1,0 +1,191 @@
+"""Image sources for decks that aren't one downloadable archive.
+
+  * Wikimedia Commons searches: freely licensed photos fetched as small
+    thumbnails, with every file's licence and author written to raw/CREDITS.tsv
+  * jigsaw pieces: generated locally by cutting another deck's photos into
+    randomly rotated puzzle-piece shapes (curvy edges in every direction)
+"""
+import hashlib
+import html
+import json
+import re
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import numpy as np
+import cv2
+
+USER_AGENT = "MosaicCam/2.0 (personal hobby photomosaic; python-urllib)"
+COMMONS_API = "https://commons.wikimedia.org/w/api.php"
+THUMB_WIDTH = 250            # a standard Commons thumbnail size (served from cache)
+
+
+def _get(url, tries=5):
+    """HTTP GET with backoff on rate limiting / transient errors."""
+    for attempt in range(tries):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.read()
+        except urllib.error.HTTPError as e:
+            if e.code not in (429, 500, 502, 503, 504) or attempt == tries - 1:
+                raise
+        except urllib.error.URLError:
+            if attempt == tries - 1:
+                raise
+        time.sleep(2 * 2 ** attempt)
+
+
+def _plain(text):
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", html.unescape(text or ""))).strip()
+
+
+def commons_search(query, limit):
+    """Yield dicts (title, thumb, page, licence, artist) for bitmap files."""
+    got, offset = 0, 0
+    while got < limit:
+        params = dict(action="query", format="json", generator="search",
+                      gsrsearch=f"{query} filetype:bitmap", gsrnamespace=6, gsrlimit=50,
+                      gsroffset=offset, prop="imageinfo", iiprop="url|mime|extmetadata",
+                      iiurlwidth=THUMB_WIDTH, iiextmetadatafilter="LicenseShortName|Artist")
+        url = COMMONS_API + "?" + urllib.parse.urlencode(params)
+        for attempt in range(12):
+            data = json.loads(_get(url))
+            if "error" not in data:
+                break
+            # e.g. 'cirrussearch-too-busy-error': search is overloaded, back off
+            time.sleep(min(30, 3 * (attempt + 1)))
+        else:
+            raise RuntimeError(data["error"].get("info", "search failed"))
+        time.sleep(0.5)                     # be gentle with the search API
+        pages = sorted(data.get("query", {}).get("pages", {}).values(),
+                       key=lambda p: p.get("index", 0))
+        for p in pages:
+            info = (p.get("imageinfo") or [{}])[0]
+            if info.get("mime") not in ("image/jpeg", "image/png") or "thumburl" not in info:
+                continue
+            meta = info.get("extmetadata", {})
+            yield dict(title=p["title"], thumb=info["thumburl"], page=info.get("descriptionurl", ""),
+                       licence=_plain(meta.get("LicenseShortName", {}).get("value")),
+                       artist=_plain(meta.get("Artist", {}).get("value"))[:120])
+            got += 1
+            if got >= limit:
+                return
+        offset = data.get("continue", {}).get("gsroffset")
+        if not offset:
+            return
+
+
+def fetch_commons(queries, dest: Path, per_query=200, workers=4):
+    """Search Commons for each query, download thumbnails, record credits.
+    Returns the queries that failed (re-running only fetches what's missing)."""
+    dest.mkdir(parents=True, exist_ok=True)
+    seen, todo, failed = set(), [], []
+    for q in queries:
+        n = 0
+        try:
+            results = list(commons_search(q, per_query))
+        except RuntimeError as e:
+            print(f"  '{q}': search failed ({e}), will retry on the next build")
+            failed.append(q)
+            continue
+        for item in results:
+            if item["title"] in seen:
+                continue
+            seen.add(item["title"])
+            slug = re.sub(r"[^a-z0-9]+", "_", q.lower()).strip("_")
+            ext = ".png" if item["thumb"].split("?")[0].lower().endswith(".png") else ".jpg"
+            # named by the Commons title, so re-runs find the same file again
+            item["file"] = f"{slug}/{hashlib.md5(item['title'].encode()).hexdigest()[:12]}{ext}"
+            todo.append(item)
+            n += 1
+        print(f"  '{q}': {n} files")
+
+    def download(item):
+        target = dest / item["file"]
+        if target.exists():
+            return item
+        try:
+            data = _get(item["thumb"])
+        except Exception as e:                 # one bad file shouldn't stop the deck
+            print(f"  skip {item['title']}: {e}")
+            return None
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        return item
+
+    print(f"  downloading {len(todo)} thumbnails ...")
+    done = []
+    with ThreadPoolExecutor(workers) as pool:
+        for i, item in enumerate(pool.map(download, todo), 1):
+            if item:
+                done.append(item)
+            if i % 250 == 0:
+                print(f"    {i}/{len(todo)}")
+    credits = dest / "CREDITS.tsv"
+    old = credits.read_text(encoding="utf-8").splitlines()[1:] if credits.exists() else []
+    with open(credits, "w", encoding="utf-8") as f:
+        f.write("file\ttitle\tlicence\tauthor\tsource\n")
+        mine = {it["file"] for it in done}
+        for line in old:                     # keep credits from earlier partial runs
+            if line.split("\t", 1)[0] not in mine:
+                f.write(line + "\n")
+        for it in done:
+            f.write("\t".join([it["file"], it["title"], it["licence"], it["artist"], it["page"]]) + "\n")
+    print(f"  {len(done)} images -> {dest}  (licences/authors in CREDITS.tsv)")
+    return failed
+
+
+# --------------------------------------------------------------------------
+# Jigsaw pieces
+# --------------------------------------------------------------------------
+def piece_mask(size, rng):
+    """A jigsaw piece: square body, each side a knob out, a hole in, or flat."""
+    lo, hi = int(size * 0.2), int(size * 0.8)
+    c, r = (lo + hi) // 2, int(size * 0.11)
+    off = int(r * 0.55)
+    m = np.zeros((size, size), np.uint8)
+    cv2.rectangle(m, (lo, lo), (hi, hi), 255, -1)
+    for (x, y), (dx, dy) in (((c, lo), (0, -1)), ((hi, c), (1, 0)),
+                             ((c, hi), (0, 1)), ((lo, c), (-1, 0))):
+        kind = rng.choice(3, p=[0.45, 0.45, 0.10])
+        if kind == 0:     # knob
+            cv2.circle(m, (x + dx * off, y + dy * off), r, 255, -1, cv2.LINE_AA)
+        elif kind == 1:   # hole
+            cv2.circle(m, (x - dx * off, y - dy * off), r, 0, -1, cv2.LINE_AA)
+    return m
+
+
+def make_puzzle(photo_paths, dest: Path, n=2500, size=96, seed=0):
+    """Cut random crops of the given photos into randomly rotated jigsaw
+    pieces lying on a dark table, with a drop shadow and a cut line."""
+    dest.mkdir(parents=True, exist_ok=True)
+    rng = np.random.default_rng(seed)
+    centre = (size / 2, size / 2)
+    for i in range(n):
+        img = cv2.imread(str(photo_paths[rng.integers(len(photo_paths))]))
+        if img is None:
+            continue
+        h, w = img.shape[:2]
+        s = int(min(h, w) * rng.uniform(0.35, 1.0))
+        y, x = rng.integers(0, h - s + 1), rng.integers(0, w - s + 1)
+        photo = cv2.resize(img[y:y + s, x:x + s], (size, size), interpolation=cv2.INTER_AREA)
+
+        rot = cv2.getRotationMatrix2D(centre, float(rng.uniform(0, 360)), 1.0)
+        mask = cv2.warpAffine(piece_mask(size, rng), rot, (size, size))
+        photo = cv2.warpAffine(photo, rot, (size, size), borderMode=cv2.BORDER_REFLECT)
+
+        table = np.full((size, size, 3), rng.integers(10, 45, 3), np.float32)
+        shadow = cv2.GaussianBlur(np.roll(mask, (3, 3), (0, 1)), (0, 0), 2.5)[..., None] / 255
+        table *= 1 - 0.6 * shadow
+        a = mask[..., None].astype(np.float32) / 255
+        out = photo * a + table * (1 - a)
+        edge = cv2.morphologyEx(mask, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
+        out[edge > 0] *= 0.45                                  # the cut line
+        cv2.imwrite(str(dest / f"piece_{i:05d}.jpg"), out.astype(np.uint8),
+                    [cv2.IMWRITE_JPEG_QUALITY, 92])
+    print(f"  {n} jigsaw pieces -> {dest}")

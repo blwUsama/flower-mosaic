@@ -396,7 +396,8 @@ class Live:
     """Live state + key handling. All built banks for the chosen grid are
     preloaded so switching set / tile size is instant."""
 
-    HELP = "keys: 1-4 set  e edges  +/- tile size  b blend  s snapshot  q quit"
+    HELP = ("keys: 1 flowers 2 creepy 3 puzzle 4 textures 5 paintings 6 glass 7 bugs "
+            "8 minerals 9 emoji 0 mine | e edges  +/- tile size  b blend  s snapshot  q quit")
 
     def __init__(self, args):
         self.args = args
@@ -441,8 +442,8 @@ class Live:
         r = self.r
         if key in ("q", "\x1b"):
             return False
-        if key in "1234":
-            name = tilesets.ORDER[int(key) - 1]
+        if key in "1234567890":
+            name = tilesets.ORDER[(int(key) - 1) % 10]
             if not self.sizes(name):
                 self.say(f"set '{name}' not built: python3 mosaic.py build --set {name} "
                          f"--grid {self.args.grid}")
@@ -544,7 +545,7 @@ def main(argv=None):
     b.add_argument("--grid", type=int, nargs="+", default=[2], choices=(1, 2, 3),
                    help="descriptor grid G (1 = mean colour only, v1); several allowed")
     b.add_argument("--k", type=int, default=32, help="shortlist size stored in the LUT")
-    b.add_argument("--max-tiles", type=int, default=40000, help="cap on tiles per bank")
+    b.add_argument("--max-tiles", type=int, default=100000, help="cap on tiles per bank")
     b.add_argument("--recolor", action=argparse.BooleanOptionalAction, default=None,
                    help="add hue-rotated/dark/grey variants (default: per set)")
     b.add_argument("--augment", nargs="?", const="auto", default="none",
