@@ -1,0 +1,13 @@
+# Source photos are third-party / personal: never commit them.
+tiles_raw/
+
+# Generated artifacts (rebuild with build_tiles.py / build_lut.py)
+tiles.npz
+lut.npy
+*_mosaic.png
+*_mosaic.jpg
+
+__pycache__/
+*.pyc
+.venv/
+venv/
