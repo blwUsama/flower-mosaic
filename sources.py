@@ -8,7 +8,9 @@
 import hashlib
 import html
 import json
+import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -24,9 +26,13 @@ COMMONS_API = "https://commons.wikimedia.org/w/api.php"
 THUMB_WIDTH = 250            # a standard Commons thumbnail size (served from cache)
 
 
+_tls = threading.local()       # per thread: where to report waits (the portal shows them)
+
+
 def _get(url, tries=8):
     """HTTP GET with backoff on rate limiting / transient errors. On 429
     (too many requests) it waits as long as the server's Retry-After says."""
+    host = urllib.parse.urlsplit(url).netloc
     for attempt in range(tries):
         wait = min(60, 2 * 2 ** attempt)
         try:
@@ -39,12 +45,16 @@ def _get(url, tries=8):
             retry_after = e.headers.get("Retry-After", "")
             if retry_after.isdigit():
                 wait = max(wait, min(300, int(retry_after)))
-            print(f"  waiting {wait}s: Commons says {e.code} (rate limit), try {attempt + 1}/{tries}",
-                  flush=True)
+            msg = f"waiting {wait}s: {host} says {e.code} (rate limit), try {attempt + 1}/{tries}"
+            print("  " + msg, flush=True)
         except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
             if attempt == tries - 1:
                 raise
-            print(f"  waiting {wait}s: network error ({e}), try {attempt + 1}/{tries}", flush=True)
+            msg = f"waiting {wait}s: network error ({e}), try {attempt + 1}/{tries}"
+            print("  " + msg, flush=True)
+        report = getattr(_tls, "on_wait", None)
+        if report:
+            report(msg, time.time() + wait)
         time.sleep(wait)
 
 
@@ -148,29 +158,39 @@ def fetch_commons(queries, dest: Path, per_query=200, workers=2):
         credits.write_text("file\ttitle\tlicence\tauthor\tsource\n", encoding="utf-8")
     credited = {line.split("\t", 1)[0] for line in credits.read_text(encoding="utf-8").splitlines()[1:]}
     seen, failed, total = set(), [], 0
+    prog, cur = progress_for(dest), {}
+    _tls.on_wait = lambda m, until: prog.set("commons", cur.get("q", "?"), state="waiting", msg=m, until=until)
 
     def download(item):
         target = dest / item["file"]
         if target.exists():
             return item
+        _tls.on_wait = lambda m, until: prog.set("commons", cur.get("q", "?"), state="waiting", msg=m, until=until)
         try:
             data = _get(item["thumb"])
         except Exception as e:                 # one bad file shouldn't stop the deck
             print(f"  skip {item['title']}: {e}", flush=True)
+            prog.fail("commons", cur["q"], str(e))
             return None
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
+        prog.file("commons", cur["q"], item["file"], item["title"])
         return item
 
     for qi, q in enumerate(queries, 1):
         slug = re.sub(r"[^a-z0-9]+", "_", q.lower().replace("category:", "")).strip("_")
         have = [f for f in (dest / slug).iterdir() if f.suffix in (".jpg", ".png")] if (dest / slug).is_dir() else []
+        label = q.replace("Category:", "")
+        cur["q"] = label
         if (dest / slug / ".done").exists() or len(have) >= per_query * 0.95:
             seen.update(f"#{f.name}" for f in have)      # finished on an earlier run: skip it
             total += len(have)
+            prog.set("commons", label, state="done", done=len(have), target=max(len(have), 1), folder=slug, force=True)
             print(f"  [{qi}/{len(queries)}] '{q}': {len(have)} images already here (deck so far: {total})",
                   flush=True)
             continue
+        prog.set("commons", label, state="listing", done=len(have), target=per_query, folder=slug,
+                 msg="asking Commons for the file list", force=True)
         try:
             if q.startswith("Category:"):
                 results = list(commons_category(q, per_query))
@@ -178,6 +198,7 @@ def fetch_commons(queries, dest: Path, per_query=200, workers=2):
                 results = list(commons_search(q, per_query))
         except (RuntimeError, urllib.error.URLError) as e:
             print(f"  [{qi}/{len(queries)}] '{q}': failed ({e}), will retry on the next build", flush=True)
+            prog.set("commons", label, state="failed", msg=str(e)[:200], force=True)
             failed.append(q)
             continue
         todo = []
@@ -189,6 +210,8 @@ def fetch_commons(queries, dest: Path, per_query=200, workers=2):
             # named by the Commons title, so re-runs find the same file again
             item["file"] = f"{slug}/{hashlib.md5(item['title'].encode()).hexdigest()[:12]}{ext}"
             todo.append(item)
+        prog.set("commons", label, state="downloading", target=len(todo), msg=f"{len(results)} files listed",
+                 done=sum((dest / it["file"]).exists() for it in todo), force=True)
         with ThreadPoolExecutor(workers) as pool:
             done = [it for it in pool.map(download, todo) if it]
         with open(credits, "a", encoding="utf-8") as f:
@@ -201,8 +224,370 @@ def fetch_commons(queries, dest: Path, per_query=200, workers=2):
         if len(done) >= len(todo) * 0.95:
             (dest / slug).mkdir(parents=True, exist_ok=True)
             (dest / slug / ".done").touch()              # re-runs skip this category
+            prog.set("commons", label, state="done", msg="", force=True)
+        else:
+            prog.set("commons", label, state="partial", msg="some files failed, retried next build", force=True)
         print(f"  [{qi}/{len(queries)}] '{q}': {len(done)} images (deck so far: {total})", flush=True)
     print(f"  {total} images -> {dest}  (licences/authors in CREDITS.tsv)", flush=True)
+    return failed
+
+
+# --------------------------------------------------------------------------
+# Progress for the download portal
+# --------------------------------------------------------------------------
+class Progress:
+    """Live status of one deck's downloads in raw/.progress.json: one entry per
+    source and category (state, files done / target, failures, wait reason,
+    the last few files). Written at most once a second, atomically, so the
+    portal can read it any time for almost nothing."""
+
+    def __init__(self, dest):
+        self.path = Path(dest) / ".progress.json"
+        self.lock = threading.Lock()
+        try:
+            self.data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self.data = {}
+        for e in self.data.values():                   # a new run: nothing is in flight yet
+            if e.get("state") in ("listing", "downloading", "waiting"):
+                e["state"], e["msg"] = "queued", ""
+        self.written = 0.0
+
+    def _entry(self, source, cat):
+        return self.data.setdefault(f"{source}|{cat}", dict(
+            source=source, cat=cat, state="queued", done=0, target=0, failed=0, msg="",
+            recent=[], started=None, updated=None, folder=""))
+
+    def set(self, source, cat, force=False, **kw):
+        with self.lock:
+            e = self._entry(source, cat)
+            if kw.get("state") not in (None, "waiting"):
+                kw.setdefault("until", None)
+            e.update(kw)
+            now = time.time()
+            if kw.get("state") == "downloading" and not e.get("started"):
+                e["started"] = now
+            e["updated"] = now
+            self._flush(force)
+
+    def file(self, source, cat, name, title):
+        with self.lock:
+            e = self._entry(source, cat)
+            e["done"] += 1
+            if e["state"] == "waiting":
+                e["state"], e["msg"], e["until"] = "downloading", "", None
+            e["recent"] = (e["recent"] + [[name, (title or "")[:90], round(time.time())]])[-12:]
+            e["updated"] = time.time()
+            self._flush()
+
+    def fail(self, source, cat, why):
+        with self.lock:
+            e = self._entry(source, cat)
+            e["failed"] += 1
+            e["last_error"] = why[:150]
+            self._flush()
+
+    def _flush(self, force=False):
+        now = time.time()
+        if not force and now - self.written < 1.0:
+            return
+        self.written = now
+        tmp = self.path.with_name(f".progress.{threading.get_ident()}.tmp")
+        try:
+            tmp.write_text(json.dumps(self.data), encoding="utf-8")
+            os.replace(tmp, self.path)
+        except OSError:                     # the portal was reading it: next write wins
+            pass
+
+
+_progress, _progress_lock = {}, threading.Lock()
+
+
+def progress_for(dest):
+    with _progress_lock:
+        key = str(Path(dest).resolve())
+        if key not in _progress:
+            Path(dest).mkdir(parents=True, exist_ok=True)
+            _progress[key] = Progress(dest)
+        return _progress[key]
+
+
+# --------------------------------------------------------------------------
+# More free sources (so a deck never waits on one site)
+# --------------------------------------------------------------------------
+# Each lister yields dicts: id, url (+ optional alt), title, licence, artist, page.
+# They're ordered best-first where the source can say what's best: most-faved
+# nature photos, museum highlights, the most famous paintings.
+
+def _json(url):
+    return json.loads(_get(url))
+
+
+def inat_lister(taxon, limit):
+    """iNaturalist research-grade observations of a taxon, most-faved first,
+    CC0 / CC BY / CC BY-SA photos only. iNat asks for ~1 API call a second."""
+    base = "https://api.inaturalist.org/v1"
+    found = _json(f"{base}/taxa?" + urllib.parse.urlencode(dict(q=taxon, per_page=1)))["results"]
+    if not found:
+        raise RuntimeError(f"no iNaturalist taxon '{taxon}'")
+    tid, got = found[0]["id"], 0
+    for page in range(1, 51):
+        time.sleep(1.1)
+        d = _json(f"{base}/observations?" + urllib.parse.urlencode(dict(
+            taxon_id=tid, quality_grade="research", photo_license="cc0,cc-by,cc-by-sa",
+            order_by="votes", per_page=200, page=page)))
+        if not d.get("results"):
+            return
+        for r in d["results"]:
+            ph = next((p for p in r.get("photos", []) if p.get("license_code") in ("cc0", "cc-by", "cc-by-sa")), None)
+            if not ph:
+                continue
+            t = r.get("taxon") or {}
+            yield dict(id=f"inat{ph['id']}", url=re.sub(r"/square\.", "/medium.", ph["url"]),
+                       title=t.get("preferred_common_name") or t.get("name", ""),
+                       licence=ph["license_code"].upper(), artist=(ph.get("attribution") or "")[:120],
+                       page=f"https://www.inaturalist.org/observations/{r['id']}")
+            got += 1
+            if got >= limit:
+                return
+
+
+_NASA_SKIP = re.compile(r"(?i)\b(astronauts?|press|conference|meeting|ceremony|portrait|briefing|team|"
+                        r"employees?|visit|award|launch pad|crew|interview|students?)\b")
+
+
+def nasa_lister(query, limit):
+    """NASA Image Library (public domain): astronomy searches, people/press photos skipped."""
+    got = 0
+    for page in range(1, 101):
+        d = _json("https://images-api.nasa.gov/search?" + urllib.parse.urlencode(
+            dict(q=query, media_type="image", page=page)))
+        items = d["collection"]["items"]
+        if not items:
+            return
+        for it in items:
+            data = it["data"][0]
+            href = next((l["href"] for l in it.get("links", []) if l.get("rel") == "preview"), None)
+            if not href or _NASA_SKIP.search(data.get("title", "") + " " + data.get("description", "")[:300]):
+                continue
+            yield dict(id="nasa" + data["nasa_id"], url=href.replace("~thumb.", "~medium."), alt=href,
+                       title=data.get("title", ""), licence="NASA, public domain",
+                       artist=data.get("center", ""), page=f"https://images.nasa.gov/details/{data['nasa_id']}")
+            got += 1
+            if got >= limit:
+                return
+        time.sleep(0.3)
+
+
+def met_lister(department, limit):
+    """The Met's open-access (CC0) objects of one department, museum
+    highlights first. Every object needs its own request, so they're read
+    6 at a time (The Met allows 80 a second)."""
+    base = "https://collectionapi.metmuseum.org/public/collection/v1"
+    ids = _json(f"{base}/objects?departmentIds={department}")["objectIDs"] or []
+
+    def one(oid):
+        try:
+            o = _json(f"{base}/objects/{oid}")
+        except Exception:
+            return None
+        if not (o.get("isPublicDomain") and o.get("primaryImageSmall")):
+            return None
+        return o
+
+    objs = []
+    with ThreadPoolExecutor(6) as pool:
+        for o in pool.map(one, ids):
+            if o:
+                objs.append(o)
+    objs.sort(key=lambda o: (not o.get("isHighlight"), not o.get("isTimelineWork")))
+    for o in objs[:limit]:
+        yield dict(id=f"met{o['objectID']}", url=o["primaryImageSmall"],
+                   title=f"{o.get('title', '')} - {o.get('artistDisplayName', '')}".strip(" -"),
+                   licence="CC0 (The Met open access)", artist=o.get("artistDisplayName", ""),
+                   page=o.get("objectURL", ""))
+
+
+def cma_lister(query, limit):
+    """Cleveland Museum of Art open access (CC0). query is a URL query string,
+    e.g. 'type=Painting&highlight=1' or 'q=skull'."""
+    got = 0
+    params = dict(urllib.parse.parse_qsl(query))
+    for skip in range(0, 20000, 100):
+        d = _json("https://openaccess-api.clevelandart.org/api/artworks/?" + urllib.parse.urlencode(
+            dict(cc0=1, has_image=1, limit=100, skip=skip, **params)))
+        if not d.get("data"):
+            return
+        for a in d["data"]:
+            url = ((a.get("images") or {}).get("web") or {}).get("url")
+            if not url:
+                continue
+            who = ((a.get("creators") or [{}])[0] or {}).get("description", "")
+            yield dict(id=f"cma{a['id']}", url=url, title=f"{a.get('title', '')} - {who}".strip(" -"),
+                       licence="CC0 (Cleveland Museum of Art)", artist=who[:120], page=a.get("url", ""))
+            got += 1
+            if got >= limit:
+                return
+        time.sleep(0.3)
+
+
+def _commons_thumb(file_url, width=250):
+    """Commons file URL -> its thumbnail on the image servers (not the API)."""
+    name = urllib.parse.unquote(file_url.rsplit("/", 1)[-1]).replace(" ", "_")
+    if not name.lower().endswith((".jpg", ".jpeg", ".png")):
+        return None, name
+    h = hashlib.md5(name.encode()).hexdigest()
+    q = urllib.parse.quote(name)
+    return f"https://upload.wikimedia.org/wikipedia/commons/thumb/{h[0]}/{h[:2]}/{q}/{width}px-{q}", name
+
+
+def wikidata_lister(spec, limit):
+    """Works by these artists, most famous first (= most Wikipedia languages
+    with an article about the work). spec: 'paintings:Artist A;Artist B',
+    'any:...' (also prints, drawings) or 'series:Black Paintings;...' (every
+    work that is part of these series). Images are Commons thumbnails."""
+    kind, artists = spec.split(":", 1)
+    artists = [a.strip() for a in artists.split(";") if a.strip()]
+    per = max(15, limit // max(1, len(artists)) + 10)
+    typ = "?item wdt:P31 wd:Q3305213." if kind == "paintings" else ""
+    out = []
+    if kind == "series":
+        labels = " ".join(f'"{a}"@en' for a in artists)
+        q = f'''SELECT ?item ?img ?links ?label ?sl WHERE {{ VALUES ?sl {{ {labels} }}
+          ?s rdfs:label ?sl. ?item wdt:P179|wdt:P361 ?s; wdt:P18 ?img; wikibase:sitelinks ?links.
+          OPTIONAL {{ ?item rdfs:label ?label. FILTER(lang(?label) = "en") }} }}'''
+        rows = _json("https://query.wikidata.org/sparql?" + urllib.parse.urlencode(dict(query=q, format="json")))
+        for b in rows["results"]["bindings"]:
+            url, fname = _commons_thumb(b["img"]["value"])
+            if url:
+                out.append(dict(id="wd" + b["item"]["value"].rsplit("/", 1)[-1], url=url,
+                                title=f"{b.get('label', {}).get('value', fname)} ({b['sl']['value']})",
+                                artist="", licence="public domain (old master)", page=b["item"]["value"],
+                                fame=int(b["links"]["value"])))
+        artists = []
+    for name in artists:
+        q = f'''SELECT ?item ?img ?links ?label WHERE {{
+          ?c rdfs:label "{name}"@en. ?item wdt:P170 ?c; wdt:P18 ?img; wikibase:sitelinks ?links. {typ}
+          OPTIONAL {{ ?item rdfs:label ?label. FILTER(lang(?label) = "en") }}
+        }} ORDER BY DESC(?links) LIMIT {per}'''
+        try:
+            rows = _json("https://query.wikidata.org/sparql?" + urllib.parse.urlencode(dict(query=q, format="json")))
+        except Exception as e:
+            print(f"  wikidata: {name} failed ({e})", flush=True)
+            continue
+        for b in rows["results"]["bindings"]:
+            url, fname = _commons_thumb(b["img"]["value"])
+            if url:
+                out.append(dict(id="wd" + b["item"]["value"].rsplit("/", 1)[-1], url=url,
+                                title=f"{b.get('label', {}).get('value', fname)} - {name}", artist=name,
+                                licence="public domain (old master)", page=b["item"]["value"],
+                                fame=int(b["links"]["value"])))
+        time.sleep(1.0)
+    out.sort(key=lambda d: -d["fame"])
+    yield from out[:limit]
+
+
+def openverse_lister(query, limit):
+    """Openverse (CC-licensed Flickr photos). Without an account it gives 240
+    results a search and ~100 searches a day, so it's a supplement."""
+    got = 0
+    for page in range(1, 13):
+        d = _json("https://api.openverse.org/v1/images/?" + urllib.parse.urlencode(dict(
+            q=query, license="by,by-sa,cc0,pdm", source="flickr", mature="false", page_size=20, page=page)))
+        for r in d.get("results", []):
+            yield dict(id=f"ov{r['id']}", url=r["url"], title=r.get("title", ""),
+                       licence=f"{r.get('license', '').upper()} {r.get('license_version', '')}".strip(),
+                       artist=(r.get("creator") or "")[:120], page=r.get("foreign_landing_url", ""))
+            got += 1
+            if got >= limit:
+                return
+        if page >= d.get("page_count", 0):
+            return
+        time.sleep(1.5)
+
+
+LISTERS = dict(inat=inat_lister, nasa=nasa_lister, met=met_lister, cma=cma_lister,
+               wikidata=wikidata_lister, openverse=openverse_lister)
+
+
+def fetch_listing(kind, cats, dest: Path, per_cat=300, workers=3):
+    """Download per category from one of LISTERS, with credits and progress.
+    Same rules as fetch_commons: a finished category is marked .done, a
+    re-run only fetches what's missing. Returns the categories that failed."""
+    lister = LISTERS[kind]
+    dest.mkdir(parents=True, exist_ok=True)
+    credits = dest / "CREDITS.tsv"
+    if not credits.exists():
+        credits.write_text("file\ttitle\tlicence\tauthor\tsource\n", encoding="utf-8")
+    prog, failed, write = progress_for(dest), [], threading.Lock()
+    for cat in cats:
+        label = cat if kind != "cma" else cat.replace("q=", "").replace("&", " ")
+        if kind == "wikidata":                    # 'paintings:A;B;C' -> 'paintings by A + 2 more'
+            what, who = cat.split(":", 1)
+            who = who.split(";")
+            label = f"{what} by {who[0]}" + (f" + {len(who) - 1} more" if len(who) > 1 else "")
+        slug = kind + "_" + re.sub(r"[^a-z0-9]+", "_", label[:40].lower()).strip("_")
+        folder = dest / slug
+        have = [f for f in folder.iterdir() if f.suffix in (".jpg", ".png")] if folder.is_dir() else []
+        if (folder / ".done").exists():
+            prog.set(kind, label, state="done", done=len(have), target=max(len(have), 1), folder=slug, force=True)
+            continue
+        _tls.on_wait = lambda m, until, label=label: prog.set(kind, label, state="waiting", msg=m, until=until)
+        prog.set(kind, label, state="listing", done=len(have), target=per_cat, folder=slug, force=True,
+                 msg="asking for the file list")
+        try:
+            items, seen = [], set()
+            for it in lister(cat, per_cat):
+                if it["id"] not in seen:
+                    seen.add(it["id"])
+                    items.append(it)
+                    if len(items) % 50 == 0:
+                        prog.set(kind, label, msg=f"listed {len(items)} so far")
+        except Exception as e:
+            print(f"  [{kind}] '{label}': listing failed ({e}), retried next build", flush=True)
+            prog.set(kind, label, state="failed", msg=str(e)[:200], force=True)
+            failed.append(cat)
+            continue
+        for it in items:
+            ext = ".png" if it["url"].split("?")[0].lower().endswith(".png") else ".jpg"
+            it["file"] = f"{slug}/{hashlib.md5(it['id'].encode()).hexdigest()[:12]}{ext}"
+        prog.set(kind, label, state="downloading", target=len(items), force=True, msg=f"{len(items)} files listed",
+                 done=sum((dest / it["file"]).exists() for it in items))
+
+        def download(it):
+            target = dest / it["file"]
+            if target.exists():
+                return True
+            _tls.on_wait = lambda m, until: prog.set(kind, label, state="waiting", msg=m, until=until)
+            for url in filter(None, (it["url"], it.get("alt"))):
+                try:
+                    data = _get(url, tries=5)
+                    break
+                except Exception as e:
+                    err = str(e)
+            else:
+                prog.fail(kind, label, f"{it['title'][:60]}: {err}")
+                return False
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            with write:
+                with open(credits, "a", encoding="utf-8") as f:
+                    f.write("\t".join(x.replace("\t", " ") for x in
+                                      [it["file"], it["title"], it["licence"], it["artist"], it["page"]]) + "\n")
+            prog.file(kind, label, it["file"], it["title"])
+            return True
+
+        with ThreadPoolExecutor(workers) as pool:
+            ok = sum(pool.map(download, items))
+        if items and ok >= len(items) * 0.95:
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / ".done").touch()
+            prog.set(kind, label, state="done", msg="", force=True)
+        else:
+            prog.set(kind, label, state="partial" if items else "failed",
+                     msg="no results" if not items else f"{len(items) - ok} files failed, retried next build", force=True)
+            failed.append(cat)
+        print(f"  [{kind}] '{label}': {ok}/{len(items)} images", flush=True)
     return failed
 
 

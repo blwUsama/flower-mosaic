@@ -108,7 +108,19 @@ them up. To see tiles clearly, use **32 px tiles** or **zoom in** (zoom always s
 Also buildable with `--set`: `textures` ([DTD](https://www.robots.ox.ac.uk/~vgg/data/dtd/), research use),
 `emoji` ([OpenMoji](https://openmoji.org), CC BY-SA 4.0), and `mine` (your own photos in `tilesets/mine/raw/`).
 
-**Wikimedia Commons decks** only contain freely licensed files (CC BY, CC BY-SA, public
+**Sources.** Besides Wikimedia Commons, decks pull from
+[iNaturalist](https://www.inaturalist.org) (most-faved research-grade photos, CC0/CC BY/CC BY-SA:
+flowers, bugs, deep sea), [NASA's image library](https://images.nasa.gov) (public domain: space),
+[The Met](https://www.metmuseum.org/art/collection) and the
+[Cleveland Museum of Art](https://www.clevelandart.org/open-access) (CC0 open access, museum
+highlights first: paintings, glass), [Wikidata](https://www.wikidata.org) (the most famous works of
+famous painters, ranked by how many Wikipedias cover them, plus Goya's Black Paintings, Caprichos
+and Disasters of War for `creepy`), and [Openverse](https://openverse.org) (CC-licensed Flickr photos:
+neon, food, eyes, glass). A deck downloads from all its sources at once, so one slow or
+rate-limited site never holds it up, and each source records its progress in
+`raw/.progress.json` (what the download portal shows).
+
+**All sources** only contain freely licensed files (CC BY, CC BY-SA, public
 domain). Each file's licence, author and page is recorded in `tilesets/<deck>/raw/CREDITS.tsv`.
 Fine for a personal mosaic; if you publish one, credit the authors listed there.
 
