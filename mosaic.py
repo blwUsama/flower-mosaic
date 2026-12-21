@@ -401,7 +401,7 @@ class Live:
     HELP = ("keys: 1 flowers 2 creepy 3 puzzle 4 textures 5 paintings 6 glass 7 bugs "
             "8 minerals 9 emoji 0 mine | e edges  +/- tile size  z/x zoom in/out  i j k l pan  r resolution "
             "(or mouse wheel + drag)  b blend  s snapshot  q quit")
-    WIDTHS = (640, 1280, 2560)     # 'r' cycles the output width (height keeps aspect)
+    WIDTHS = (320, 640, 1280, 2560)     # 'r' cycles the output width (height keeps aspect)
     ZOOM_MIN_TILE = 32      # zoomed views use tiles at least this big (sharper)
 
     def __init__(self, args):
