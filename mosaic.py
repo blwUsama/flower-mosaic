@@ -51,10 +51,13 @@ def load_tile_images(path, cfg, bg):
     """One source image -> list of BGR crops (two for bg='both')."""
     if cfg.get("alpha"):
         img = cv2.imdecode(np.fromfile(str(path), np.uint8), cv2.IMREAD_UNCHANGED)
-        if img is None or img.ndim != 3:
+        if img is None:
             return []
+        if img.ndim == 2:
+            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
         if img.shape[2] == 4:
-            if (img[..., 3] > 127).mean() < MIN_COVERAGE:      # near-empty glyph
+            # emoji: skip near-empty glyphs; blocks: skip see-through items/plants
+            if (img[..., 3] > 127).mean() < cfg.get("min_opaque", MIN_COVERAGE):
                 return []
             bgs = ["black", "white"] if bg == "both" else [bg]
             return [square_crop(composite(img, BG_COLORS[b]), cfg["crop"]) for b in bgs]
@@ -81,7 +84,9 @@ def base_tiles(name, bg):
     tiles = []
     for i, p in enumerate(paths, 1):
         for crop in load_tile_images(p, cfg, bg):
-            tiles.append(cv2.resize(crop, (BASE, BASE), interpolation=cv2.INTER_AREA))
+            # pixel art (16 px blocks) is scaled up with hard edges, photos smoothly
+            tiles.append(cv2.resize(crop, (BASE, BASE), interpolation=cv2.INTER_NEAREST
+                                    if cfg.get("pixel") else cv2.INTER_AREA))
         if i % 1000 == 0:
             print(f"  {i}/{len(paths)}")
     if not tiles:
@@ -399,7 +404,7 @@ class Live:
     preloaded so switching set / tile size is instant."""
 
     HELP = ("keys: 1 flowers 2 creepy 3 puzzle 4 textures 5 paintings 6 glass 7 bugs "
-            "8 minerals 9 emoji 0 mine | e edges  +/- tile size  z/x zoom in/out  i j k l pan  [ ] resolution "
+            "8 minerals 9 emoji 0 blocks | e edges  +/- tile size  z/x zoom in/out  i j k l pan  [ ] resolution "
             "(or mouse wheel + drag)  b blend  s snapshot  q quit")
     SIZES = (320, 480, 640, 960, 1280, 1920, 2560)   # output long side: [ ] step, r cycles
     ZOOM_MIN_TILE = 32      # zoomed views use tiles at least this big (sharper)

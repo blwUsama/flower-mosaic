@@ -7,6 +7,7 @@ Layout (raw images are gitignored):
                                              grid descriptors, colour LUT
 """
 import io
+import re
 import os
 import sys
 import tarfile
@@ -64,11 +65,18 @@ SETS = {
                       url="https://github.com/hfg-gmuend/openmoji/releases/latest/download/openmoji-72x72-color.zip")],
         licence="OpenMoji, CC BY-SA 4.0 ('All emojis designed by OpenMoji')",
         crop=1.0, recolor=False, rotate=False, alpha=True),
+    "blocks": dict(
+        sources=[dict(key="main", kind="zip", size="~10 MB",
+                      url="https://github.com/luanti-org/minetest_game/archive/refs/heads/master.zip",
+                      include=r"/mods/[^/]+/(textures/[^/]+\.png|license\.txt)$")],
+        licence="Minetest Game (Luanti) textures, CC BY-SA 3.0 / 4.0 - authors in the game's mods/*/license.txt",
+        crop=1.0, recolor=True, rotate=True, alpha=True, pixel=True,
+        min_opaque=0.97),      # solid blocks only: items, tools and plants are see-through
     "mine": dict(sources=[], licence="your own photos", crop=1.0, recolor=True, rotate=True),
 }
 # keys 1..9, 0 in the live view
 ORDER = ["flowers", "creepy", "puzzle", "textures", "paintings", "glass", "bugs", "minerals",
-         "emoji", "mine"]
+         "emoji", "blocks"]      # 'mine' (your own photos) still builds; use --set mine
 
 
 def raw_dir(name):
@@ -108,7 +116,7 @@ def ensure_raw(name):
             continue
         print(f"[{name}] fetching {src['key']} ({src['size']}) - licence: {cfg['licence']}")
         if src["kind"] in ("tgz", "zip"):
-            fetch(src["url"], src["kind"], raw)
+            fetch(src["url"], src["kind"], raw, include=src.get("include"))
         elif src["kind"] == "commons":
             import sources
             if sources.fetch_commons(src["queries"], raw, src["per_query"]):
@@ -154,7 +162,8 @@ def _wanted(name):
     return s in IMAGE_EXTS or PurePosixPath(name).name.upper().startswith("LICENSE")
 
 
-def fetch(url, fmt, dest, max_files=None):
+def fetch(url, fmt, dest, max_files=None, include=None):
+    wanted = (lambda n: _wanted(n) and re.search(include, n)) if include else _wanted
     dest.mkdir(parents=True, exist_ok=True)
     count = 0
     with urllib.request.urlopen(url) as resp:
@@ -163,7 +172,7 @@ def fetch(url, fmt, dest, max_files=None):
         if fmt == "tgz":
             with tarfile.open(fileobj=stream, mode="r|gz") as tar:
                 for m in tar:
-                    if not m.isfile() or not _wanted(m.name):
+                    if not m.isfile() or not wanted(m.name):
                         continue
                     target = _safe_target(dest, m.name)
                     if target is None:
@@ -176,7 +185,7 @@ def fetch(url, fmt, dest, max_files=None):
         elif fmt == "zip":
             with zipfile.ZipFile(io.BytesIO(stream.read())) as z:
                 for info in z.infolist():
-                    if info.is_dir() or not _wanted(info.filename):
+                    if info.is_dir() or not wanted(info.filename):
                         continue
                     target = _safe_target(dest, info.filename)
                     if target is None:

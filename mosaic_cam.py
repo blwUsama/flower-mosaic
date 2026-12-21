@@ -319,7 +319,7 @@ button:active{background:#22e4ff33}
  <button data-k="3">puzzle</button><button data-k="4">texture</button>
  <button data-k="5">paint</button><button data-k="6">glass</button>
  <button data-k="7">bugs</button><button data-k="8">mineral</button>
- <button data-k="9">emoji</button>
+ <button data-k="9">emoji</button><button data-k="0">blocks</button>
  <button class="p" data-k="z">zoom +</button><button class="p" data-k="x">zoom -</button>
  <button data-k="-">tiles -</button><button data-k="+">tiles +</button>
  <button data-k="e">edges</button><button data-k="b">blend</button>
