@@ -188,6 +188,36 @@ class MjpegHttpSource:
         self.resp.close()
 
 
+class BrowserSource:
+    """The phone's camera through Chrome: the stream page (MjpegSink, run
+    with --source browser) films with getUserMedia and POSTs JPEG frames to
+    /frame. No camera app needed - Chrome keeps the camera while it's open."""
+
+    def __init__(self, sink, size, rotate, hflip):
+        self.sink, self.seq = sink, sink.in_seq       # wait for the first new frame
+        self.size, self.rotate, self.hflip = size, rotate, hflip
+        sink.camera = True
+        print("Waiting for the camera: open the page in Chrome and allow camera access ...")
+
+    def read(self):
+        while True:
+            with self.sink.in_cond:
+                self.sink.in_cond.wait_for(lambda: self.sink.in_seq != self.seq, timeout=1.0)
+                if self.sink.in_seq == self.seq:
+                    continue
+                self.seq, jpg = self.sink.in_seq, self.sink.in_jpeg
+            frame = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
+            if frame is None:
+                continue
+            scale = max(self.size) / max(frame.shape[:2])      # keep the phone's aspect
+            if abs(scale - 1) > 0.01:
+                frame = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+            return orient(frame, self.rotate, self.hflip)
+
+    def close(self):
+        pass
+
+
 class CvSource:
     """Any OpenCV source: a webcam index, a video file, or a network stream
     such as tcp://<pi-ip>:8888 from rpicam-vid (the 'laptop does the work'
@@ -296,7 +326,23 @@ button:active{background:#22e4ff33}
  <button class="p" data-k="r">resolution</button>
  <button data-k="s">snap</button>
 </div>
+<video id="cam" playsinline muted style="display:none"></video>
 <script>
+const CAMERA=false;
+if(CAMERA){(async()=>{
+  const cam=document.getElementById('cam'), c=document.createElement('canvas');
+  try{cam.srcObject=await navigator.mediaDevices.getUserMedia(
+        {video:{facingMode:'environment',width:{ideal:1280},height:{ideal:960}},audio:false});}
+  catch(e){alert('camera: '+e);return;}
+  await cam.play();
+  for(;;){
+    const w=cam.videoWidth, h=cam.videoHeight;
+    if(w){const k=Math.min(1,1280/Math.max(w,h)); c.width=w*k; c.height=h*k;
+      c.getContext('2d').drawImage(cam,0,0,c.width,c.height);
+      const b=await new Promise(r=>c.toBlob(r,'image/jpeg',0.8));
+      try{await fetch('/frame',{method:'POST',body:b});}catch(e){}}
+    else await new Promise(r=>setTimeout(r,100));
+  }})();}
 const v=document.getElementById('v'), send=q=>fetch('/ev?'+q).catch(()=>{});
 document.querySelectorAll('button').forEach(b=>b.onclick=()=>send('k='+encodeURIComponent(b.dataset.k)));
 function pos(e){ // screen point -> frame pixel (img uses object-fit: contain)
@@ -320,6 +366,8 @@ v.onpointerup=e=>{if(start&&!moved){const[x,y]=pos(e);send(`m=wheel&x=${x}&y=${y
         self.cond = threading.Condition()
         self.jpeg, self.seq, self.clients = None, 0, 0
         self.web_keys, self.mouse_events = [], []     # from the page's buttons / taps
+        self.camera = False                           # page films with the phone camera
+        self.in_cond, self.in_jpeg, self.in_seq = threading.Condition(), None, 0
         sink = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -328,7 +376,8 @@ v.onpointerup=e=>{if(start&&!moved){const[x,y]=pos(e);send(`m=wheel&x=${x}&y=${y
 
             def do_GET(self):
                 if self.path in ("/", "/index.html"):
-                    self._send(200, "text/html", sink.PAGE)
+                    self._send(200, "text/html",
+                               sink.PAGE.replace(b"CAMERA=false", b"CAMERA=%s" % (b"true" if sink.camera else b"false")))
                 elif self.path.startswith("/snapshot.jpg"):
                     jpeg = sink.wait_frame(-1)[1]
                     self._send(200, "image/jpeg", jpeg)
@@ -342,6 +391,16 @@ v.onpointerup=e=>{if(start&&!moved){const[x,y]=pos(e);send(`m=wheel&x=${x}&y=${y
                     elif q.get("m") in ("down", "drag", "wheel"):
                         sink.mouse_events.append((q["m"], int(q.get("x", 0)),
                                                   int(q.get("y", 0)), int(q.get("d", 0))))
+                    self._send(204, "text/plain", b"")
+                else:
+                    self._send(404, "text/plain", b"not found")
+
+            def do_POST(self):
+                if self.path.startswith("/frame"):
+                    body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                    with sink.in_cond:
+                        sink.in_jpeg, sink.in_seq = body, sink.in_seq + 1
+                        sink.in_cond.notify_all()
                     self._send(204, "text/plain", b"")
                 else:
                     self._send(404, "text/plain", b"not found")

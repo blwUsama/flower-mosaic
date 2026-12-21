@@ -19,7 +19,7 @@ import cv2
 import tilesets
 from build_tiles import augment as recolor_variants, gap_stats, lab_means, load_photo
 from mosaic_common import bgr_to_lab, nearest_k, resize_tiles
-from mosaic_cam import CvSource, MjpegHttpSource, MjpegSink, PiCamSource, TvSink, orient
+from mosaic_cam import BrowserSource, CvSource, MjpegHttpSource, MjpegSink, PiCamSource, TvSink, orient
 
 BASE = 32          # source crops are cached at 32 px, then shrunk per tile size
 LUT_LEVELS = 32
@@ -576,7 +576,13 @@ class Live:
 
 def cmd_run(args):
     live = Live(args)
-    src, sink = open_source(args), open_sink(args)
+    if args.source == "browser":            # phone camera through the Chrome page
+        args.display = "stream"
+        sink = open_sink(args)
+        src = BrowserSource(sink, tuple(int(v) for v in args.res.lower().split("x")),
+                            args.rotate, args.hflip)
+    else:
+        src, sink = open_source(args), open_sink(args)
     keys = TerminalKeys()
     print(f"Live: {live.status()}, grid {args.grid}. {Live.HELP}")
     frames, t_rep = 0, time.perf_counter()
