@@ -151,6 +151,43 @@ class PiCamSource:
         self.cam.close()
 
 
+class MjpegHttpSource:
+    """Reads an MJPEG-over-HTTP stream (e.g. the Android 'IP Webcam' app at
+    http://127.0.0.1:8080/video) in plain Python: split the multipart stream
+    on JPEG start/end markers and decode each frame with cv2.imdecode.
+    Needs no FFmpeg, so it works with OpenCV builds that can't open network
+    video (Termux)."""
+
+    def __init__(self, url, size, rotate, hflip):
+        import urllib.request
+        self.resp = urllib.request.urlopen(url, timeout=10)
+        self.buf = b""
+        self.size, self.rotate, self.hflip = size, rotate, hflip
+
+    def read(self):
+        while True:
+            start = self.buf.find(b"\xff\xd8")
+            end = self.buf.find(b"\xff\xd9", start + 2) if start >= 0 else -1
+            if start >= 0 and end >= 0:
+                jpg, self.buf = self.buf[start:end + 2], self.buf[end + 2:]
+                frame = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
+                if frame is None:
+                    continue
+                # only the newest frame matters: drop any backlog
+                if len(self.buf) > 4_000_000:
+                    self.buf = b""
+                if frame.shape[1::-1] != self.size:
+                    frame = cv2.resize(frame, self.size, interpolation=cv2.INTER_AREA)
+                return orient(frame, self.rotate, self.hflip)
+            chunk = self.resp.read(65536)
+            if not chunk:
+                return None
+            self.buf += chunk
+
+    def close(self):
+        self.resp.close()
+
+
 class CvSource:
     """Any OpenCV source: a webcam index, a video file, or a network stream
     such as tcp://<pi-ip>:8888 from rpicam-vid (the 'laptop does the work'

@@ -19,7 +19,7 @@ import cv2
 import tilesets
 from build_tiles import augment as recolor_variants, gap_stats, lab_means, load_photo
 from mosaic_common import bgr_to_lab, nearest_k, resize_tiles
-from mosaic_cam import CvSource, MjpegSink, PiCamSource, TvSink, orient
+from mosaic_cam import CvSource, MjpegHttpSource, MjpegSink, PiCamSource, TvSink, orient
 
 BASE = 32          # source crops are cached at 32 px, then shrunk per tile size
 LUT_LEVELS = 32
@@ -343,6 +343,8 @@ def open_source(args):
     size = tuple(int(v) for v in args.res.lower().split("x"))
     if args.source == "picam":
         return PiCamSource(size, args.rotate, args.hflip)
+    if args.source.startswith(("http://", "https://")):     # e.g. IP Webcam on Android
+        return MjpegHttpSource(args.source, size, args.rotate, args.hflip)
     return CvSource(args.source, size, args.rotate, args.hflip)
 
 
