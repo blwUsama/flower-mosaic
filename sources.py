@@ -163,6 +163,14 @@ def fetch_commons(queries, dest: Path, per_query=200, workers=2):
         return item
 
     for qi, q in enumerate(queries, 1):
+        slug = re.sub(r"[^a-z0-9]+", "_", q.lower().replace("category:", "")).strip("_")
+        have = [f for f in (dest / slug).iterdir() if f.suffix in (".jpg", ".png")] if (dest / slug).is_dir() else []
+        if (dest / slug / ".done").exists() or len(have) >= per_query * 0.95:
+            seen.update(f"#{f.name}" for f in have)      # finished on an earlier run: skip it
+            total += len(have)
+            print(f"  [{qi}/{len(queries)}] '{q}': {len(have)} images already here (deck so far: {total})",
+                  flush=True)
+            continue
         try:
             if q.startswith("Category:"):
                 results = list(commons_category(q, per_query))
@@ -173,7 +181,6 @@ def fetch_commons(queries, dest: Path, per_query=200, workers=2):
             failed.append(q)
             continue
         todo = []
-        slug = re.sub(r"[^a-z0-9]+", "_", q.lower().replace("category:", "")).strip("_")
         for item in results:
             if item["title"] in seen:
                 continue
@@ -191,6 +198,9 @@ def fetch_commons(queries, dest: Path, per_query=200, workers=2):
                     f.write("\t".join([it["file"], it["title"], it["licence"],
                                        it["artist"], it["page"]]) + "\n")
         total += len(done)
+        if len(done) >= len(todo) * 0.95:
+            (dest / slug).mkdir(parents=True, exist_ok=True)
+            (dest / slug / ".done").touch()              # re-runs skip this category
         print(f"  [{qi}/{len(queries)}] '{q}': {len(done)} images (deck so far: {total})", flush=True)
     print(f"  {total} images -> {dest}  (licences/authors in CREDITS.tsv)", flush=True)
     return failed
