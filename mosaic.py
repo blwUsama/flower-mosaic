@@ -496,10 +496,17 @@ class Live:
 
     @property
     def bank(self):
-        return self.banks[self.set, self.tile]
+        key = (self.set, self.tile)
+        if key not in self.banks:              # a big (32 px) size: load it the first time
+            if key not in self.zoom_banks:
+                self.say(f"loading {self.tile}px {self.set} tiles ...")
+                self.zoom_banks[key] = Bank(self.zoom_paths[key])
+            self.banks[key] = self.zoom_banks[key]
+        return self.banks[key]
 
     def sizes(self, name=None):
-        return sorted(t for n, t in self.banks if n == (name or self.set))
+        name = name or self.set
+        return sorted({t for n, t in self.banks if n == name} | {t for n, t in self.zoom_paths if n == name})
 
     def nearest_tile(self, want):
         return min(self.sizes(), key=lambda t: abs(t - want))
