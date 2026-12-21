@@ -9,6 +9,7 @@ v1 scripts (build_tiles.py / build_lut.py / mosaic_cam.py) still work as before;
 this file reuses their pieces.
 """
 import argparse
+from collections import OrderedDict
 import sys
 import time
 from pathlib import Path
@@ -411,21 +412,21 @@ class Live:
 
     def __init__(self, args):
         self.args = args
-        self.banks, self.zoom_paths, self.zoom_banks = {}, {}, {}
+        # Banks load on first use and only the last --cache of them stay in
+        # memory: quick start-up and little RAM (phones, the 4 GB Pi), at the
+        # cost of a short pause the first time you switch to a deck.
+        self.paths, self.cache = {}, OrderedDict()
         for name in tilesets.ORDER + ["blocks"]:   # blocks: key 0 fallback
             for path in sorted((tilesets.ROOT / name).glob(f"tiles_*_g{args.grid}.npz")):
-                size = int(path.stem.split("_")[1])
-                if size >= self.ZOOM_MIN_TILE:      # big tiles: loaded on first zoom
-                    self.zoom_paths[name, size] = path
-                    continue
-                bank = Bank(path)
-                self.banks[name, bank.T] = bank
-        if not self.banks:
+                self.paths[name, int(path.stem.split("_")[1])] = path
+        if not self.paths:
             sys.exit(f"No tile banks with grid {args.grid} built yet: "
                      f"python3 mosaic.py build --set {args.set} --grid {args.grid}")
-        print("Loaded: " + ", ".join(f"{n} {t}px ({len(b.tiles)} tiles)"
-                                     for (n, t), b in self.banks.items()))
-        self.set = args.set if any(n == args.set for n, _ in self.banks) else next(iter(self.banks))[0]
+        decks = {}
+        for n, t in self.paths:
+            decks.setdefault(n, []).append(t)
+        print("Decks: " + ", ".join(f"{n} {'/'.join(map(str, sorted(ts)))}px" for n, ts in decks.items()))
+        self.set = args.set if args.set in decks else next(iter(decks))
         self.tile = self.nearest_tile(args.tile)
         self.edge_on_weight = args.edge_weight or 0.7
         self.blend_on = args.blend or 0.4
@@ -440,14 +441,33 @@ class Live:
     def zoom_bank(self):
         """The sharpest tiles for the current set: a 32 px bank if one was
         built (loaded the first time you zoom), else the current bank."""
-        sizes = sorted(t for n, t in self.zoom_paths if n == self.set)
+        sizes = [t for t in self.sizes() if t >= self.ZOOM_MIN_TILE]
         if not sizes:
             return self.bank
-        key = (self.set, sizes[0])
-        if key not in self.zoom_banks:
-            self.say(f"loading {sizes[0]}px {self.set} tiles for zoom ...")
-            self.zoom_banks[key] = Bank(self.zoom_paths[key])
-        return self.zoom_banks[key]
+        return self.load((self.set, sizes[0]))
+
+    def load(self, key):
+        """The bank for (set, tile size), loading it and dropping the least
+        recently used one if more than --cache are in memory."""
+        if key in self.cache:
+            self.cache.move_to_end(key)
+            return self.cache[key]
+        while len(self.cache) >= max(1, self.args.cache):
+            self.cache.popitem(last=False)
+            self.r._last_key = None                    # never reuse a match from a dropped bank
+        t = time.perf_counter()
+        self.cache[key] = Bank(self.paths[key])
+        print(f"loaded {key[0]} {key[1]}px ({len(self.cache[key].tiles)} tiles) "
+              f"in {time.perf_counter() - t:.1f}s", flush=True)
+        return self.cache[key]
+
+    def want_long(self):
+        """Long side of camera frame the mosaic can actually use: twice the
+        descriptor resolution (cols * G, times the zoom). The phone page scales
+        its uploads to this, so it doesn't encode and send pixels we'd throw away."""
+        T = self.zoom_bank().T if self.zoom > 1 else self.tile
+        long = self.long or max(self.cam_wh)
+        return int(np.clip(2 * long / T * self.args.grid * self.zoom, 160, 1280))
 
     def view(self, frame):
         """Normal view: (frame, bank). Zoomed by Z: crop 1/Z of the frame
@@ -501,17 +521,11 @@ class Live:
 
     @property
     def bank(self):
-        key = (self.set, self.tile)
-        if key not in self.banks:              # a big (32 px) size: load it the first time
-            if key not in self.zoom_banks:
-                self.say(f"loading {self.tile}px {self.set} tiles ...")
-                self.zoom_banks[key] = Bank(self.zoom_paths[key])
-            self.banks[key] = self.zoom_banks[key]
-        return self.banks[key]
+        return self.load((self.set, self.tile))
 
     def sizes(self, name=None):
         name = name or self.set
-        return sorted({t for n, t in self.banks if n == name} | {t for n, t in self.zoom_paths if n == name})
+        return sorted(t for n, t in self.paths if n == name)
 
     def nearest_tile(self, want):
         return min(self.sizes(), key=lambda t: abs(t - want))
@@ -614,6 +628,8 @@ def cmd_run(args):
             t1 = time.perf_counter()
             t_cap += t1 - t0
             view, bank = live.view(frame)
+            if sink is not None and hasattr(sink, "want"):
+                sink.want = live.want_long()         # phone page: upload size to send
             out = live.r.render(view, bank)
             if sink and getattr(sink, "mouse_events", None):
                 events = sink.mouse_events[:]          # the web page adds from another thread
@@ -704,6 +720,7 @@ def main(argv=None):
     r.add_argument("--windowed", action="store_true")
     r.add_argument("--port", type=int, default=8080)
     r.add_argument("--quality", type=int, default=80)
+    r.add_argument("--cache", type=int, default=4, help="tile banks kept in memory (lower = less RAM)")
     r.add_argument("--stats-every", type=float, default=3.0, help="seconds between timing lines")
     r.add_argument("--match-every", type=int, default=1,
                    help="re-match tiles only every N frames (speed fallback)")

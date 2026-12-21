@@ -339,17 +339,17 @@ if(CAMERA){(async()=>{
         {video:{facingMode:'environment',width:{ideal:960},height:{ideal:720},frameRate:{ideal:30}},audio:false});}
   catch(e){alert('camera: '+e);return;}
   await cam.play();
-  let busy=0, sent=0, t0=performance.now();
+  let busy=0, sent=0, t0=performance.now(), want=800, kb=0;
   async function push(){            // up to 2 uploads in flight
     const w=cam.videoWidth, h=cam.videoHeight;
     if(!w||busy>=2)return;
-    const k=Math.min(1,800/Math.max(w,h)); c.width=Math.round(w*k); c.height=Math.round(h*k);
+    const k=Math.min(1,want/Math.max(w,h)); c.width=Math.round(w*k); c.height=Math.round(h*k);
     g.drawImage(cam,0,0,c.width,c.height); busy++;
     const b=await new Promise(r=>c.toBlob(r,'image/jpeg',0.75));
-    try{await fetch('/frame',{method:'POST',body:b});sent++;}catch(e){}
+    try{const r=await fetch('/frame',{method:'POST',body:b});want=+(await r.text())||want;sent++;kb+=b.size/1024;}catch(e){}
     busy--;
     const dt=(performance.now()-t0)/1000;
-    if(dt>2){st.textContent=`cam ${w}x${h}  ${(sent/dt).toFixed(1)} fps sent`;sent=0;t0=performance.now();}
+    if(dt>2){st.textContent=`cam ${c.width}x${c.height}  ${(sent/dt).toFixed(1)} fps  ${(kb/sent||0).toFixed(0)} KB`;sent=0;kb=0;t0=performance.now();}
   }
   const tick=()=>{push();
     if(cam.requestVideoFrameCallback)cam.requestVideoFrameCallback(tick);else setTimeout(tick,33);};
@@ -380,6 +380,7 @@ v.onpointerup=e=>{if(start&&!moved){const[x,y]=pos(e);send(`m=wheel&x=${x}&y=${y
         self.web_keys, self.mouse_events = [], []     # from the page's buttons / taps
         self.camera = False                           # page films with the phone camera
         self.in_cond, self.in_jpeg, self.in_seq = threading.Condition(), None, 0
+        self.want = 800                               # upload long side the mosaic needs
         sink = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -420,7 +421,7 @@ v.onpointerup=e=>{if(start&&!moved){const[x,y]=pos(e);send(`m=wheel&x=${x}&y=${y
                     with sink.in_cond:
                         sink.in_jpeg, sink.in_seq = body, sink.in_seq + 1
                         sink.in_cond.notify_all()
-                    self._send(204, "text/plain", b"")
+                    self._send(200, "text/plain", str(sink.want).encode())
                 else:
                     self._send(404, "text/plain", b"not found")
 
