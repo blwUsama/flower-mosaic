@@ -326,23 +326,34 @@ button:active{background:#22e4ff33}
  <button class="p" data-k="[">res -</button><button class="p" data-k="]">res +</button>
  <button data-k="s">snap</button>
 </div>
-<video id="cam" playsinline muted style="display:none"></video>
+<video id="cam" playsinline muted autoplay
+  style="position:fixed;top:6px;right:6px;width:72px;border:1px solid #22e4ff;opacity:.7"></video>
+<div id="st" style="position:fixed;top:6px;left:8px;color:#22e4ff;font-size:12px"></div>
 <script>
 const CAMERA=false;
 if(CAMERA){(async()=>{
-  const cam=document.getElementById('cam'), c=document.createElement('canvas');
+  const cam=document.getElementById('cam'), st=document.getElementById('st'),
+        c=document.createElement('canvas'), g=c.getContext('2d');
   try{cam.srcObject=await navigator.mediaDevices.getUserMedia(
-        {video:{facingMode:'environment',width:{ideal:1280},height:{ideal:960}},audio:false});}
+        {video:{facingMode:'environment',width:{ideal:960},height:{ideal:720},frameRate:{ideal:30}},audio:false});}
   catch(e){alert('camera: '+e);return;}
   await cam.play();
-  for(;;){
+  let busy=0, sent=0, t0=performance.now();
+  async function push(){            // up to 2 uploads in flight
     const w=cam.videoWidth, h=cam.videoHeight;
-    if(w){const k=Math.min(1,1280/Math.max(w,h)); c.width=w*k; c.height=h*k;
-      c.getContext('2d').drawImage(cam,0,0,c.width,c.height);
-      const b=await new Promise(r=>c.toBlob(r,'image/jpeg',0.8));
-      try{await fetch('/frame',{method:'POST',body:b});}catch(e){}}
-    else await new Promise(r=>setTimeout(r,100));
-  }})();}
+    if(!w||busy>=2)return;
+    const k=Math.min(1,800/Math.max(w,h)); c.width=Math.round(w*k); c.height=Math.round(h*k);
+    g.drawImage(cam,0,0,c.width,c.height); busy++;
+    const b=await new Promise(r=>c.toBlob(r,'image/jpeg',0.75));
+    try{await fetch('/frame',{method:'POST',body:b});sent++;}catch(e){}
+    busy--;
+    const dt=(performance.now()-t0)/1000;
+    if(dt>2){st.textContent=`cam ${w}x${h}  ${(sent/dt).toFixed(1)} fps sent`;sent=0;t0=performance.now();}
+  }
+  const tick=()=>{push();
+    if(cam.requestVideoFrameCallback)cam.requestVideoFrameCallback(tick);else setTimeout(tick,33);};
+  tick(); setInterval(push,50);
+  })();}
 const v=document.getElementById('v'), send=q=>fetch('/ev?'+q).catch(()=>{});
 document.querySelectorAll('button').forEach(b=>b.onclick=()=>send('k='+encodeURIComponent(b.dataset.k)));
 function pos(e){ // screen point -> frame pixel (img uses object-fit: contain)
