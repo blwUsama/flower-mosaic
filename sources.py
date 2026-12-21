@@ -46,8 +46,9 @@ def _get(url, tries=8):
 
 
 def _api(params):
-    """One Commons API call, paced to about one per second."""
-    time.sleep(1.0)
+    """One Commons API call. Calls are strictly one at a time (Wikimedia's
+    rule for API clients) with a short pause between them."""
+    time.sleep(0.25)
     return json.loads(_get(COMMONS_API + "?" + urllib.parse.urlencode(params)))
 
 
@@ -135,67 +136,60 @@ def commons_search(query, limit):
 
 def fetch_commons(queries, dest: Path, per_query=200, workers=2):
     """For each query ('Category:Name' = browse that category tree, anything
-    else = full-text search), collect files, download thumbnails, record
-    credits. Returns the queries that failed; re-running only fetches what's
-    missing."""
+    else = full-text search): list its files, download their thumbnails right
+    away and append their credits, so progress is saved category by category.
+    Returns the queries that failed; re-running only fetches what's missing."""
     dest.mkdir(parents=True, exist_ok=True)
-    seen, todo, failed = set(), [], []
-    for q in queries:
-        n = 0
-        try:
-            if q.startswith("Category:"):
-                results = list(commons_category(q, per_query))
-            else:
-                results = list(commons_search(q, per_query))
-        except (RuntimeError, urllib.error.URLError) as e:
-            print(f"  '{q}': failed ({e}), will retry on the next build", flush=True)
-            failed.append(q)
-            continue
-        for item in results:
-            if item["title"] in seen:
-                continue
-            seen.add(item["title"])
-            slug = re.sub(r"[^a-z0-9]+", "_", q.lower().replace("category:", "")).strip("_")
-            ext = ".png" if item["thumb"].split("?")[0].lower().endswith(".png") else ".jpg"
-            # named by the Commons title, so re-runs find the same file again
-            item["file"] = f"{slug}/{hashlib.md5(item['title'].encode()).hexdigest()[:12]}{ext}"
-            todo.append(item)
-            n += 1
-        print(f"  '{q}': {n} files", flush=True)
+    credits = dest / "CREDITS.tsv"
+    if not credits.exists():
+        credits.write_text("file\ttitle\tlicence\tauthor\tsource\n", encoding="utf-8")
+    credited = {line.split("\t", 1)[0] for line in credits.read_text(encoding="utf-8").splitlines()[1:]}
+    seen, failed, total = set(), [], 0
 
     def download(item):
         target = dest / item["file"]
         if target.exists():
             return item
         try:
-            time.sleep(0.2)
             data = _get(item["thumb"])
         except Exception as e:                 # one bad file shouldn't stop the deck
-            print(f"  skip {item['title']}: {e}")
+            print(f"  skip {item['title']}: {e}", flush=True)
             return None
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
         return item
 
-    print(f"  downloading {len(todo)} thumbnails ...")
-    done = []
-    with ThreadPoolExecutor(workers) as pool:
-        for i, item in enumerate(pool.map(download, todo), 1):
-            if item:
-                done.append(item)
-            if i % 250 == 0:
-                print(f"    {i}/{len(todo)}", flush=True)
-    credits = dest / "CREDITS.tsv"
-    old = credits.read_text(encoding="utf-8").splitlines()[1:] if credits.exists() else []
-    with open(credits, "w", encoding="utf-8") as f:
-        f.write("file\ttitle\tlicence\tauthor\tsource\n")
-        mine = {it["file"] for it in done}
-        for line in old:                     # keep credits from earlier partial runs
-            if line.split("\t", 1)[0] not in mine:
-                f.write(line + "\n")
-        for it in done:
-            f.write("\t".join([it["file"], it["title"], it["licence"], it["artist"], it["page"]]) + "\n")
-    print(f"  {len(done)} images -> {dest}  (licences/authors in CREDITS.tsv)")
+    for qi, q in enumerate(queries, 1):
+        try:
+            if q.startswith("Category:"):
+                results = list(commons_category(q, per_query))
+            else:
+                results = list(commons_search(q, per_query))
+        except (RuntimeError, urllib.error.URLError) as e:
+            print(f"  [{qi}/{len(queries)}] '{q}': failed ({e}), will retry on the next build", flush=True)
+            failed.append(q)
+            continue
+        todo = []
+        slug = re.sub(r"[^a-z0-9]+", "_", q.lower().replace("category:", "")).strip("_")
+        for item in results:
+            if item["title"] in seen:
+                continue
+            seen.add(item["title"])
+            ext = ".png" if item["thumb"].split("?")[0].lower().endswith(".png") else ".jpg"
+            # named by the Commons title, so re-runs find the same file again
+            item["file"] = f"{slug}/{hashlib.md5(item['title'].encode()).hexdigest()[:12]}{ext}"
+            todo.append(item)
+        with ThreadPoolExecutor(workers) as pool:
+            done = [it for it in pool.map(download, todo) if it]
+        with open(credits, "a", encoding="utf-8") as f:
+            for it in done:
+                if it["file"] not in credited:
+                    credited.add(it["file"])
+                    f.write("\t".join([it["file"], it["title"], it["licence"],
+                                       it["artist"], it["page"]]) + "\n")
+        total += len(done)
+        print(f"  [{qi}/{len(queries)}] '{q}': {len(done)} images (deck so far: {total})", flush=True)
+    print(f"  {total} images -> {dest}  (licences/authors in CREDITS.tsv)", flush=True)
     return failed
 
 
