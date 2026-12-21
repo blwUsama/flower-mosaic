@@ -281,7 +281,7 @@ def _mc_tint(name):
 
 def find_minecraft_jar():
     import glob, os
-    if os.environ.get("MINECRAFT_JAR"):
+    if os.environ.get("MINECRAFT_JAR"):            # a jar, resource-pack zip or folder
         return Path(os.environ["MINECRAFT_JAR"])
     roots = [Path(os.environ.get("APPDATA", "")) / ".minecraft", Path.home() / ".minecraft",
              Path.home() / "Library/Application Support/minecraft"]
@@ -304,23 +304,28 @@ def extract_minecraft(dest):
     out = Path(dest) / "block"
     out.mkdir(parents=True, exist_ok=True)
     n = 0
-    with zipfile.ZipFile(jar) as z:
-        for name in z.namelist():
-            m = re.fullmatch(r"assets/minecraft/textures/block/([a-z0-9_]+)\.png", name)
-            if not m:
-                continue
-            img = cv2.imdecode(np.frombuffer(z.read(name), np.uint8), cv2.IMREAD_UNCHANGED)
-            if img is None:
-                continue
-            if img.ndim == 2:
-                img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
-            h, w = img.shape[:2]
-            if h > w:                                   # animated strip: first frame
-                img = img[:w]
-            tint = _mc_tint(m.group(1))
-            if tint is not None:
-                c = img[..., :3].astype(np.float32) * (np.array(tint, np.float32) / 255)
-                img[..., :3] = c.astype(np.uint8)
-            cv2.imwrite(str(out / f"{m.group(1)}.png"), img)
-            n += 1
+    if jar.is_dir():               # an unpacked jar / resource pack / plain folder of block PNGs
+        files = [(str(p.relative_to(jar)).replace("\\", "/"), p.read_bytes) for p in jar.rglob("*.png")]
+        if any("/textures/block/" in "/" + f for f, _ in files):
+            files = [(f, r) for f, r in files if "/textures/block/" in "/" + f]
+    else:                          # the game jar or a resource-pack .zip
+        z = zipfile.ZipFile(jar)
+        files = [(f, (lambda f=f: z.read(f))) for f in z.namelist()
+                 if f.endswith(".png") and "/textures/block/" in "/" + f]
+    for name, read in files:
+        stem = Path(name).stem.lower()
+        img = cv2.imdecode(np.frombuffer(read(), np.uint8), cv2.IMREAD_UNCHANGED)
+        if img is None:
+            continue
+        if img.ndim == 2:
+            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        h, w = img.shape[:2]
+        if h > w:                                   # animated strip: first frame
+            img = img[:w]
+        tint = _mc_tint(stem)
+        if tint is not None:
+            c = img[..., :3].astype(np.float32) * (np.array(tint, np.float32) / 255)
+            img[..., :3] = c.astype(np.uint8)
+        cv2.imwrite(str(out / f"{stem}.png"), img)
+        n += 1
     print(f"  {n} block textures from {jar}")
