@@ -39,9 +39,12 @@ def _get(url, tries=8):
             retry_after = e.headers.get("Retry-After", "")
             if retry_after.isdigit():
                 wait = max(wait, min(300, int(retry_after)))
-        except urllib.error.URLError:
+            print(f"  waiting {wait}s: Commons says {e.code} (rate limit), try {attempt + 1}/{tries}",
+                  flush=True)
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
             if attempt == tries - 1:
                 raise
+            print(f"  waiting {wait}s: network error ({e}), try {attempt + 1}/{tries}", flush=True)
         time.sleep(wait)
 
 
