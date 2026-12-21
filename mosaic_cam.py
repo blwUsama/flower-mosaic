@@ -305,11 +305,12 @@ class MjpegSink:
 <meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
 <title>mosaic</title><style>
 body{margin:0;background:#0b0d12;color:#d7dce6;font:14px Consolas,monospace;
-     display:flex;flex-direction:column;height:100vh;overflow:hidden}
+     display:flex;flex-direction:column;height:100vh;height:100dvh;overflow:hidden}
 #v{flex:1;min-height:0;width:100%;object-fit:contain;touch-action:none}
-#bar{display:flex;flex-wrap:wrap;gap:6px;padding:8px;justify-content:center}
+#bar{display:grid;grid-template-columns:repeat(auto-fill,minmax(68px,1fr));gap:5px;padding:6px;
+     max-height:45dvh;overflow-y:auto;flex:none;padding-bottom:max(6px,env(safe-area-inset-bottom))}
 button{background:#141821;color:#22e4ff;border:1px solid #22e4ff55;border-radius:6px;
-       font:inherit;padding:10px 0;min-width:44px;flex:0 0 auto}
+       font:inherit;padding:9px 2px;white-space:nowrap}
 button.p{color:#ff3cac;border-color:#ff3cac66}
 button:active{background:#22e4ff33}
 </style></head><body>
