@@ -271,9 +271,46 @@ class MjpegSink:
     http://<pi-ip>:PORT/ (page) or http://<pi-ip>:PORT/stream.mjpg (raw).
     Frames are only JPEG-encoded while somebody is watching."""
 
-    PAGE = (b"<!doctype html><title>flower mosaic</title>"
-            b"<body style='margin:0;background:#000'>"
-            b"<img src='/stream.mjpg' style='width:100vw;height:100vh;object-fit:contain'>")
+    PAGE = """<!doctype html><html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>mosaic</title><style>
+body{margin:0;background:#0b0d12;color:#d7dce6;font:14px Consolas,monospace;
+     display:flex;flex-direction:column;height:100vh;overflow:hidden}
+#v{flex:1;min-height:0;width:100%;object-fit:contain;touch-action:none}
+#bar{display:flex;flex-wrap:wrap;gap:6px;padding:8px;justify-content:center}
+button{background:#141821;color:#22e4ff;border:1px solid #22e4ff55;border-radius:6px;
+       font:inherit;padding:10px 0;min-width:44px;flex:0 0 auto}
+button.p{color:#ff3cac;border-color:#ff3cac66}
+button:active{background:#22e4ff33}
+</style></head><body>
+<img id="v" src="/stream.mjpg">
+<div id="bar">
+ <button data-k="1">flowers</button><button data-k="2">creepy</button>
+ <button data-k="3">puzzle</button><button data-k="4">texture</button>
+ <button data-k="5">paint</button><button data-k="6">glass</button>
+ <button data-k="7">bugs</button><button data-k="8">mineral</button>
+ <button data-k="9">emoji</button>
+ <button class="p" data-k="z">zoom +</button><button class="p" data-k="x">zoom -</button>
+ <button data-k="-">tiles -</button><button data-k="+">tiles +</button>
+ <button data-k="e">edges</button><button data-k="b">blend</button>
+ <button class="p" data-k="r">resolution</button>
+ <button data-k="s">snap</button>
+</div>
+<script>
+const v=document.getElementById('v'), send=q=>fetch('/ev?'+q).catch(()=>{});
+document.querySelectorAll('button').forEach(b=>b.onclick=()=>send('k='+encodeURIComponent(b.dataset.k)));
+function pos(e){ // screen point -> frame pixel (img uses object-fit: contain)
+  const r=v.getBoundingClientRect(), W=v.naturalWidth||1, H=v.naturalHeight||1,
+        s=Math.min(r.width/W,r.height/H), ox=(r.width-W*s)/2, oy=(r.height-H*s)/2;
+  return [Math.round((e.clientX-r.left-ox)/s), Math.round((e.clientY-r.top-oy)/s)];}
+let start=null, moved=false, last=0;
+v.onpointerdown=e=>{start=[e.clientX,e.clientY];moved=false;const[x,y]=pos(e);send(`m=down&x=${x}&y=${y}`);};
+v.onpointermove=e=>{if(!start)return;
+  if(Math.hypot(e.clientX-start[0],e.clientY-start[1])>12)moved=true;
+  const t=Date.now(); if(moved&&t-last>40){last=t;const[x,y]=pos(e);send(`m=drag&x=${x}&y=${y}`);}};
+v.onpointerup=e=>{if(start&&!moved){const[x,y]=pos(e);send(`m=wheel&x=${x}&y=${y}&d=1`);}start=null;};
+</script></body></html>""".encode("utf-8")
+    # tap the picture = zoom in there, drag = pan, buttons = the keyboard keys
 
     def __init__(self, port, quality):
         import threading
@@ -282,6 +319,7 @@ class MjpegSink:
         self.quality = quality
         self.cond = threading.Condition()
         self.jpeg, self.seq, self.clients = None, 0, 0
+        self.web_keys, self.mouse_events = [], []     # from the page's buttons / taps
         sink = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -296,6 +334,15 @@ class MjpegSink:
                     self._send(200, "image/jpeg", jpeg)
                 elif self.path.startswith("/stream.mjpg"):
                     self.stream()
+                elif self.path.startswith("/ev?"):
+                    from urllib.parse import parse_qs
+                    q = {k: v[0] for k, v in parse_qs(self.path[4:]).items()}
+                    if q.get("k"):
+                        sink.web_keys.append(q["k"][:1])
+                    elif q.get("m") in ("down", "drag", "wheel"):
+                        sink.mouse_events.append((q["m"], int(q.get("x", 0)),
+                                                  int(q.get("y", 0)), int(q.get("d", 0))))
+                    self._send(204, "text/plain", b"")
                 else:
                     self._send(404, "text/plain", b"not found")
 

@@ -399,8 +399,9 @@ class Live:
     preloaded so switching set / tile size is instant."""
 
     HELP = ("keys: 1 flowers 2 creepy 3 puzzle 4 textures 5 paintings 6 glass 7 bugs "
-            "8 minerals 9 emoji 0 mine | e edges  +/- tile size  z/x zoom in/out  i j k l pan "
+            "8 minerals 9 emoji 0 mine | e edges  +/- tile size  z/x zoom in/out  i j k l pan  r resolution "
             "(or mouse wheel + drag)  b blend  s snapshot  q quit")
+    WIDTHS = (640, 1280, 2560)     # 'r' cycles the output width (height keeps aspect)
     ZOOM_MIN_TILE = 32      # zoomed views use tiles at least this big (sharper)
 
     def __init__(self, args):
@@ -428,6 +429,7 @@ class Live:
         self.zoom, self.cx, self.cy = 1, 0.5, 0.5     # zoom factor, view centre (0..1)
         self.origin, self.frame_wh = (0, 0), (1, 1)
         self.drag = None
+        self.width = None                             # None = camera's own resolution
 
     # ---------------- zoom ----------------
     def zoom_bank(self):
@@ -447,6 +449,9 @@ class Live:
         around the view centre, scale it back up, and mosaic that with the
         sharper tiles. Each tile then covers bank.T / Z camera pixels: at 2x
         with 32 px tiles that's 16 px, the same grid as the normal view."""
+        if self.width and frame.shape[1] != self.width:     # 'r': output resolution
+            h = int(round(frame.shape[0] * self.width / frame.shape[1]))
+            frame = cv2.resize(frame, (self.width, h), interpolation=cv2.INTER_LINEAR)
         H, W = frame.shape[:2]
         self.frame_wh = (W, H)
         if self.zoom == 1:
@@ -537,6 +542,13 @@ class Live:
             self.cy += {"i": -d, "k": d}.get(key, 0)
             self.cx, self.cy = float(np.clip(self.cx, 0, 1)), float(np.clip(self.cy, 0, 1))
             return True
+        elif key == "r":
+            widths = self.WIDTHS
+            cur = self.width or self.frame_wh[0]
+            self.width = widths[(widths.index(cur) + 1) % len(widths)] if cur in widths else widths[0]
+            W, H = self.frame_wh
+            self.say(f"resolution {self.width}x{int(round(H * self.width / W))}")
+            return True
         elif key == "b":
             r.blend = 0.0 if r.blend > 0 else self.blend_on
         elif key == "s":
@@ -580,9 +592,12 @@ def cmd_run(args):
             view, bank = live.view(frame)
             out = live.r.render(view, bank)
             if sink and getattr(sink, "mouse_events", None):
-                live.mouse(sink.mouse_events)
-                sink.mouse_events.clear()
+                events = sink.mouse_events[:]          # the web page adds from another thread
+                del sink.mouse_events[:len(events)]
+                live.mouse(events)
             pressed = keys.read()
+            while sink and getattr(sink, "web_keys", None):
+                pressed += sink.web_keys.pop(0)
             if sink and getattr(sink, "last_key", None) is not None:
                 pressed += chr(sink.last_key)
                 sink.last_key = None
