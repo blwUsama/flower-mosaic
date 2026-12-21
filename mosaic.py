@@ -399,13 +399,19 @@ class Live:
     preloaded so switching set / tile size is instant."""
 
     HELP = ("keys: 1 flowers 2 creepy 3 puzzle 4 textures 5 paintings 6 glass 7 bugs "
-            "8 minerals 9 emoji 0 mine | e edges  +/- tile size  b blend  s snapshot  q quit")
+            "8 minerals 9 emoji 0 mine | e edges  +/- tile size  z/x zoom in/out  i j k l pan "
+            "(or mouse wheel + drag)  b blend  s snapshot  q quit")
+    ZOOM_MIN_TILE = 32      # zoomed views use tiles at least this big (sharper)
 
     def __init__(self, args):
         self.args = args
-        self.banks = {}
+        self.banks, self.zoom_paths, self.zoom_banks = {}, {}, {}
         for name in tilesets.ORDER:
             for path in sorted((tilesets.ROOT / name).glob(f"tiles_*_g{args.grid}.npz")):
+                size = int(path.stem.split("_")[1])
+                if size >= self.ZOOM_MIN_TILE:      # big tiles: loaded on first zoom
+                    self.zoom_paths[name, size] = path
+                    continue
                 bank = Bank(path)
                 self.banks[name, bank.T] = bank
         if not self.banks:
@@ -419,6 +425,67 @@ class Live:
         self.blend_on = args.blend or 0.4
         self.r = Renderer(args.edge_weight, args.k, args.blend, args.correct, args.match_every)
         self.osd, self.osd_until = "", 0.0
+        self.zoom, self.cx, self.cy = 1, 0.5, 0.5     # zoom factor, view centre (0..1)
+        self.origin, self.frame_wh = (0, 0), (1, 1)
+        self.drag = None
+
+    # ---------------- zoom ----------------
+    def zoom_bank(self):
+        """The sharpest tiles for the current set: a 32 px bank if one was
+        built (loaded the first time you zoom), else the current bank."""
+        sizes = sorted(t for n, t in self.zoom_paths if n == self.set)
+        if not sizes:
+            return self.bank
+        key = (self.set, sizes[0])
+        if key not in self.zoom_banks:
+            self.say(f"loading {sizes[0]}px {self.set} tiles for zoom ...")
+            self.zoom_banks[key] = Bank(self.zoom_paths[key])
+        return self.zoom_banks[key]
+
+    def view(self, frame):
+        """Normal view: (frame, bank). Zoomed by Z: crop 1/Z of the frame
+        around the view centre, scale it back up, and mosaic that with the
+        sharper tiles. Each tile then covers bank.T / Z camera pixels: at 2x
+        with 32 px tiles that's 16 px, the same grid as the normal view."""
+        H, W = frame.shape[:2]
+        self.frame_wh = (W, H)
+        if self.zoom == 1:
+            self.origin = (0, 0)
+            return frame, self.bank
+        bank, Z = self.zoom_bank(), self.zoom
+        zw, zh = int(round(W / Z)), int(round(H / Z))
+        step = max(1, int(bank.T / Z))                # keep the tile grid aligned
+        x0 = int(np.clip(self.cx * W - zw / 2, 0, W - zw)) // step * step
+        y0 = int(np.clip(self.cy * H - zh / 2, 0, H - zh)) // step * step
+        self.origin = (x0, y0)
+        crop = frame[y0:y0 + zh, x0:x0 + zw]
+        return cv2.resize(crop, (W, H), interpolation=cv2.INTER_LINEAR), bank
+
+    def set_zoom(self, z, at=None):
+        """Zoom to z, keeping the camera point under `at` (output px) still."""
+        z = int(np.clip(z, 1, 8))
+        W, H = self.frame_wh
+        if at is not None:
+            px = self.origin[0] + at[0] / self.zoom          # camera point under cursor
+            py = self.origin[1] + at[1] / self.zoom
+            self.cx = (px - at[0] / z + W / z / 2) / W
+            self.cy = (py - at[1] / z + H / z / 2) / H
+        self.zoom = z
+        if z == 1:
+            self.cx, self.cy = 0.5, 0.5
+        self.say(f"zoom {z}x" + ("" if z == 1 else "  (drag or i j k l to pan, x to zoom out)"))
+
+    def mouse(self, events):
+        for kind, x, y, d in events:
+            if kind == "wheel":
+                self.set_zoom(self.zoom * 2 if d > 0 else self.zoom // 2, at=(x, y))
+            elif kind == "down":
+                self.drag = (x, y, self.cx, self.cy)
+            elif kind == "drag" and self.drag and self.zoom > 1:
+                x0, y0, cx0, cy0 = self.drag
+                W, H = self.frame_wh
+                self.cx = cx0 - (x - x0) / self.zoom / W
+                self.cy = cy0 - (y - y0) / self.zoom / H
 
     @property
     def bank(self):
@@ -433,7 +500,7 @@ class Live:
     def status(self):
         r = self.r
         return (f"{self.set} {self.tile}px  edges {'on' if r.edge_weight > 0 else 'off'}"
-                f"  blend {r.blend:g}")
+                f"  blend {r.blend:g}" + (f"  zoom {self.zoom}x" if self.zoom > 1 else ""))
 
     def say(self, msg):
         print(msg, flush=True)
@@ -461,6 +528,15 @@ class Live:
                 self.say(f"built tile sizes for {self.set}: {sizes}")
                 return True
             self.tile = sizes[i]
+        elif key in "zx":
+            self.set_zoom(self.zoom * 2 if key == "z" else self.zoom // 2)
+            return True
+        elif key in "ijkl":
+            d = 0.15 / self.zoom
+            self.cx += {"j": -d, "l": d}.get(key, 0)
+            self.cy += {"i": -d, "k": d}.get(key, 0)
+            self.cx, self.cy = float(np.clip(self.cx, 0, 1)), float(np.clip(self.cy, 0, 1))
+            return True
         elif key == "b":
             r.blend = 0.0 if r.blend > 0 else self.blend_on
         elif key == "s":
@@ -501,7 +577,11 @@ def cmd_run(args):
                 break
             t1 = time.perf_counter()
             t_cap += t1 - t0
-            out = live.r.render(frame, live.bank)
+            view, bank = live.view(frame)
+            out = live.r.render(view, bank)
+            if sink and getattr(sink, "mouse_events", None):
+                live.mouse(sink.mouse_events)
+                sink.mouse_events.clear()
             pressed = keys.read()
             if sink and getattr(sink, "last_key", None) is not None:
                 pressed += chr(sink.last_key)

@@ -245,6 +245,16 @@ class TvSink:
         cv2.moveWindow(self.WIN, 0, 0)   # first monitor
         if fullscreen:
             cv2.setWindowProperty(self.WIN, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+        self.mouse_events = []          # read by mosaic.py: wheel zoom, drag pan
+        cv2.setMouseCallback(self.WIN, self._mouse)
+
+    def _mouse(self, event, x, y, flags, _param):
+        if event == cv2.EVENT_MOUSEWHEEL:
+            self.mouse_events.append(("wheel", x, y, 1 if cv2.getMouseWheelDelta(flags) > 0 else -1))
+        elif event == cv2.EVENT_LBUTTONDOWN:
+            self.mouse_events.append(("down", x, y, 0))
+        elif event == cv2.EVENT_MOUSEMOVE and flags & cv2.EVENT_FLAG_LBUTTON:
+            self.mouse_events.append(("drag", x, y, 0))
 
     def show(self, img):
         cv2.imshow(self.WIN, img)
