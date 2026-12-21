@@ -259,3 +259,68 @@ def make_puzzle(photo_paths, dest: Path, n=2500, size=96, seed=0):
         cv2.imwrite(str(dest / f"piece_{i:05d}.jpg"), out.astype(np.uint8),
                     [cv2.IMWRITE_JPEG_QUALITY, 92])
     print(f"  {n} jigsaw pieces -> {dest}")
+
+
+# --------------------------------------------------------------------------
+# Minecraft: block textures from the user's own installed game jar
+# --------------------------------------------------------------------------
+# Biome-tinted textures are stored grey in the jar; give them plains colours.
+_MC_TINT = {"grass": (89, 189, 145), "foliage": (47, 171, 119), "water": (228, 118, 63)}   # BGR
+
+
+def _mc_tint(name):
+    if name.startswith(("grass_block_top", "grass_block_side_overlay", "short_grass", "tall_grass", "fern",
+                        "large_fern", "vine", "sugar_cane")):
+        return _MC_TINT["grass"]
+    if "leaves" in name and not name.startswith(("cherry", "azalea", "flowering", "pale")):
+        return _MC_TINT["foliage"]
+    if name.startswith("water"):
+        return _MC_TINT["water"]
+    return None
+
+
+def find_minecraft_jar():
+    import glob, os
+    if os.environ.get("MINECRAFT_JAR"):
+        return Path(os.environ["MINECRAFT_JAR"])
+    roots = [Path(os.environ.get("APPDATA", "")) / ".minecraft", Path.home() / ".minecraft",
+             Path.home() / "Library/Application Support/minecraft"]
+    roots += [Path(p) for p in glob.glob(os.path.join(os.environ.get("LOCALAPPDATA", ""), "Packages",
+                                                      "Microsoft.4297127D64EC6*", "LocalCache", "Roaming", ".minecraft"))]
+    jars = [j for r in roots for j in r.glob("versions/*/*.jar")
+            if re.fullmatch(r"\d+\.\d+(\.\d+)?", j.stem)]          # releases only, no snapshots/mods
+    if not jars:
+        raise SystemExit("No Minecraft Java game files found. Open the Minecraft Launcher, "
+                         "press PLAY on Java Edition once, then build again.")
+    key = lambda j: tuple(int(x) for x in j.stem.split("."))
+    return max(jars, key=key)
+
+
+def extract_minecraft(dest):
+    import zipfile
+    import cv2
+    import numpy as np
+    jar = find_minecraft_jar()
+    out = Path(dest) / "block"
+    out.mkdir(parents=True, exist_ok=True)
+    n = 0
+    with zipfile.ZipFile(jar) as z:
+        for name in z.namelist():
+            m = re.fullmatch(r"assets/minecraft/textures/block/([a-z0-9_]+)\.png", name)
+            if not m:
+                continue
+            img = cv2.imdecode(np.frombuffer(z.read(name), np.uint8), cv2.IMREAD_UNCHANGED)
+            if img is None:
+                continue
+            if img.ndim == 2:
+                img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+            h, w = img.shape[:2]
+            if h > w:                                   # animated strip: first frame
+                img = img[:w]
+            tint = _mc_tint(m.group(1))
+            if tint is not None:
+                c = img[..., :3].astype(np.float32) * (np.array(tint, np.float32) / 255)
+                img[..., :3] = c.astype(np.uint8)
+            cv2.imwrite(str(out / f"{m.group(1)}.png"), img)
+            n += 1
+    print(f"  {n} block textures from {jar}")

@@ -404,7 +404,7 @@ class Live:
     preloaded so switching set / tile size is instant."""
 
     HELP = ("keys: 1 flowers 2 creepy 3 puzzle 4 textures 5 paintings 6 glass 7 bugs "
-            "8 minerals 9 emoji 0 blocks | e edges  +/- tile size  z/x zoom in/out  i j k l pan  [ ] resolution "
+            "8 minerals 9 emoji 0 minecraft/blocks | e edges  +/- tile size  z/x zoom in/out  i j k l pan  [ ] resolution "
             "(or mouse wheel + drag)  b blend  s snapshot  q quit")
     SIZES = (320, 480, 640, 960, 1280, 1920, 2560)   # output long side: [ ] step, r cycles
     ZOOM_MIN_TILE = 32      # zoomed views use tiles at least this big (sharper)
@@ -412,7 +412,7 @@ class Live:
     def __init__(self, args):
         self.args = args
         self.banks, self.zoom_paths, self.zoom_banks = {}, {}, {}
-        for name in tilesets.ORDER:
+        for name in tilesets.ORDER + ["blocks"]:   # blocks: key 0 fallback
             for path in sorted((tilesets.ROOT / name).glob(f"tiles_*_g{args.grid}.npz")):
                 size = int(path.stem.split("_")[1])
                 if size >= self.ZOOM_MIN_TILE:      # big tiles: loaded on first zoom
@@ -532,6 +532,8 @@ class Live:
             return False
         if key in "1234567890":
             name = tilesets.ORDER[(int(key) - 1) % 10]
+            if name == "minecraft" and not self.sizes(name):
+                name = "blocks"                 # free look-alike until minecraft is built
             if not self.sizes(name):
                 self.say(f"set '{name}' not built: python3 mosaic.py build --set {name} "
                          f"--grid {self.args.grid}")

@@ -72,11 +72,19 @@ SETS = {
         licence="Minetest Game (Luanti) textures, CC BY-SA 3.0 / 4.0 - authors in the game's mods/*/license.txt",
         crop=1.0, recolor=True, rotate=True, alpha=True, pixel=True,
         min_opaque=0.97),      # solid blocks only: items, tools and plants are see-through
+    # Your own copy of Minecraft Java: textures are read from the game jar on
+    # this machine (play the version once in the launcher). Never redistributed:
+    # tilesets/ is git-ignored. Override the jar with MINECRAFT_JAR=path.
+    "minecraft": dict(
+        sources=[dict(key="main", kind="jar", size="local game files")],
+        licence="Mojang - from your own installed copy, personal use only, do not share",
+        crop=1.0, recolor=True, rotate=True, alpha=True, pixel=True, min_opaque=0.97),
     "mine": dict(sources=[], licence="your own photos", crop=1.0, recolor=True, rotate=True),
 }
 # keys 1..9, 0 in the live view
 ORDER = ["flowers", "creepy", "puzzle", "textures", "paintings", "glass", "bugs", "minerals",
-         "emoji", "blocks"]      # 'mine' (your own photos) still builds; use --set mine
+         "emoji", "minecraft"]   # key 0: falls back to 'blocks' if minecraft isn't built
+# 'mine' (your own photos) and 'blocks' (free Luanti textures) build with --set
 
 
 def raw_dir(name):
@@ -117,6 +125,9 @@ def ensure_raw(name):
         print(f"[{name}] fetching {src['key']} ({src['size']}) - licence: {cfg['licence']}")
         if src["kind"] in ("tgz", "zip"):
             fetch(src["url"], src["kind"], raw, include=src.get("include"))
+        elif src["kind"] == "jar":
+            import sources
+            sources.extract_minecraft(raw)
         elif src["kind"] == "commons":
             import sources
             if sources.fetch_commons(src["queries"], raw, src["per_query"]):
