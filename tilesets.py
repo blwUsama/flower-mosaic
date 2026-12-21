@@ -78,7 +78,8 @@ SETS = {
     "minecraft": dict(
         sources=[dict(key="main", kind="jar", size="local game files")],
         licence="Mojang - from your own installed copy, personal use only, do not share",
-        crop=1.0, recolor=True, rotate=True, alpha=True, pixel=True, min_opaque=0.97),
+        crop=1.0, recolor=False, rotate=False,   # real look: no blue chests, no sideways grass
+        alpha=True, pixel=True, min_opaque=0.97),
     "mine": dict(sources=[], licence="your own photos", crop=1.0, recolor=True, rotate=True),
 }
 # keys 1..9, 0 in the live view
