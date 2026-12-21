@@ -399,9 +399,9 @@ class Live:
     preloaded so switching set / tile size is instant."""
 
     HELP = ("keys: 1 flowers 2 creepy 3 puzzle 4 textures 5 paintings 6 glass 7 bugs "
-            "8 minerals 9 emoji 0 mine | e edges  +/- tile size  z/x zoom in/out  i j k l pan  r resolution "
+            "8 minerals 9 emoji 0 mine | e edges  +/- tile size  z/x zoom in/out  i j k l pan  [ ] resolution "
             "(or mouse wheel + drag)  b blend  s snapshot  q quit")
-    WIDTHS = (320, 640, 1280, 2560)     # 'r' cycles the output width (height keeps aspect)
+    SIZES = (320, 480, 640, 960, 1280, 1920, 2560)   # output long side: [ ] step, r cycles
     ZOOM_MIN_TILE = 32      # zoomed views use tiles at least this big (sharper)
 
     def __init__(self, args):
@@ -429,7 +429,7 @@ class Live:
         self.zoom, self.cx, self.cy = 1, 0.5, 0.5     # zoom factor, view centre (0..1)
         self.origin, self.frame_wh = (0, 0), (1, 1)
         self.drag = None
-        self.width = None                             # None = camera's own resolution
+        self.long, self.cam_wh = None, (1, 1)          # output long side; None = camera's
 
     # ---------------- zoom ----------------
     def zoom_bank(self):
@@ -449,9 +449,11 @@ class Live:
         around the view centre, scale it back up, and mosaic that with the
         sharper tiles. Each tile then covers bank.T / Z camera pixels: at 2x
         with 32 px tiles that's 16 px, the same grid as the normal view."""
-        if self.width and frame.shape[1] != self.width:     # 'r': output resolution
-            h = int(round(frame.shape[0] * self.width / frame.shape[1]))
-            frame = cv2.resize(frame, (self.width, h), interpolation=cv2.INTER_LINEAR)
+        self.cam_wh = frame.shape[1::-1]
+        if self.long and max(self.cam_wh) != self.long:     # [ ] r: output resolution
+            s = self.long / max(self.cam_wh)
+            frame = cv2.resize(frame, (int(round(self.cam_wh[0] * s)), int(round(self.cam_wh[1] * s))),
+                               interpolation=cv2.INTER_AREA if s < 1 else cv2.INTER_LINEAR)
         H, W = frame.shape[:2]
         self.frame_wh = (W, H)
         if self.zoom == 1:
@@ -542,12 +544,14 @@ class Live:
             self.cy += {"i": -d, "k": d}.get(key, 0)
             self.cx, self.cy = float(np.clip(self.cx, 0, 1)), float(np.clip(self.cy, 0, 1))
             return True
-        elif key == "r":
-            widths = self.WIDTHS
-            cur = self.width or self.frame_wh[0]
-            self.width = widths[(widths.index(cur) + 1) % len(widths)] if cur in widths else widths[0]
-            W, H = self.frame_wh
-            self.say(f"resolution {self.width}x{int(round(H * self.width / W))}")
+        elif key in "r[]":
+            cur = self.long or max(self.cam_wh)
+            i = min(range(len(self.SIZES)), key=lambda j: abs(self.SIZES[j] - cur))
+            i = {"]": min(i + 1, len(self.SIZES) - 1), "[": max(i - 1, 0)}.get(key, (i + 1) % len(self.SIZES))
+            self.long = self.SIZES[i]
+            W, H = self.cam_wh
+            s = self.long / max(W, H)
+            self.say(f"resolution {int(round(W * s))}x{int(round(H * s))}")
             return True
         elif key == "b":
             r.blend = 0.0 if r.blend > 0 else self.blend_on

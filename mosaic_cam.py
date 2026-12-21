@@ -323,7 +323,7 @@ button:active{background:#22e4ff33}
  <button class="p" data-k="z">zoom +</button><button class="p" data-k="x">zoom -</button>
  <button data-k="-">tiles -</button><button data-k="+">tiles +</button>
  <button data-k="e">edges</button><button data-k="b">blend</button>
- <button class="p" data-k="r">resolution</button>
+ <button class="p" data-k="[">res -</button><button class="p" data-k="]">res +</button>
  <button data-k="s">snap</button>
 </div>
 <video id="cam" playsinline muted style="display:none"></video>
@@ -379,7 +379,14 @@ v.onpointerup=e=>{if(start&&!moved){const[x,y]=pos(e);send(`m=wheel&x=${x}&y=${y
                     self._send(200, "text/html",
                                sink.PAGE.replace(b"CAMERA=false", b"CAMERA=%s" % (b"true" if sink.camera else b"false")))
                 elif self.path.startswith("/snapshot.jpg"):
-                    jpeg = sink.wait_frame(-1)[1]
+                    with sink.cond:
+                        sink.clients += 1
+                        seq = sink.seq
+                    try:
+                        jpeg = sink.wait_frame(seq)[1]
+                    finally:
+                        with sink.cond:
+                            sink.clients -= 1
                     self._send(200, "image/jpeg", jpeg)
                 elif self.path.startswith("/stream.mjpg"):
                     self.stream()
