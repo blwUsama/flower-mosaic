@@ -18,10 +18,12 @@ from pathlib import Path, PurePosixPath
 ROOT = Path(os.environ.get("MOSAIC_TILESETS") or Path(__file__).resolve().parent / "tilesets")
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
 
-def commons(*categories, per_query=250):
-    """A Commons deck: browse these categories (and 2 levels of subcategories)."""
+def commons(*categories, per_query=250, key="commons"):
+    """A Commons deck: browse these categories (and 2 levels of subcategories).
+    A deck that grows later gets a second source with its own key, so the
+    categories it already has aren't fetched again."""
     queries = [f"Category:{c}" for c in categories]
-    return dict(key="commons", kind="commons", queries=queries, per_query=per_query,
+    return dict(key=key, kind="commons", queries=queries, per_query=per_query,
                 size=f"up to {len(queries) * per_query} small thumbnails")
 
 
@@ -32,12 +34,15 @@ SETS = {
         sources=[dict(key="main", kind="tgz", size="~230 MB",
                       url="https://storage.googleapis.com/download.tensorflow.org/example_images/flower_photos.tgz"),
                  dict(key="oxford102", kind="tgz", size="~345 MB",
-                      url="https://www.robots.ox.ac.uk/~vgg/data/flowers/102/102flowers.tgz")],
+                      url="https://www.robots.ox.ac.uk/~vgg/data/flowers/102/102flowers.tgz"),
+                 commons("Stamens", per_query=600, key="macro")],     # close-ups: clear shapes
         licence="TF flower_photos: CC-BY 2.0 (raw/flower_photos/LICENSE.txt); "
                 "Oxford 102: no licence stated, research/personal use",
         crop=1.0, recolor=True, rotate=True),
     "creepy": dict(
-        sources=[commons("Halloween costumes", "Antique dolls", "Porcelain dolls", "Mannequins", "Gas masks", "Carnival masks", "Masks", "Death masks", "Plague doctors", "Scarecrows", "Ventriloquist dummies", "Marionettes", "Taxidermy", "Abandoned hospitals")],
+        sources=[commons("Halloween costumes", "Antique dolls", "Porcelain dolls", "Mannequins", "Gas masks", "Carnival masks", "Masks", "Death masks", "Plague doctors", "Scarecrows", "Ventriloquist dummies", "Marionettes", "Taxidermy", "Abandoned hospitals"),
+                 commons("Spirit photography", "Memento mori", "Catacombs", "Ossuaries", "Skulls in art",
+                         "Anatomical illustrations", "Plague doctors", key="darker")],
         licence=COMMONS_LICENCE, crop=1.0, recolor=True, rotate=True),
     "puzzle": dict(
         sources=[dict(key="pieces", kind="puzzle", from_set="flowers", n=8000, size="generated")],
@@ -52,7 +57,9 @@ SETS = {
         sources=[commons("Portrait paintings", "Landscape paintings", "Genre paintings", "Baroque paintings", "Impressionist paintings", "Expressionist paintings", "Symbolist paintings", "Ukiyo-e", "Illuminated manuscripts", "Frescos")],
         licence=COMMONS_LICENCE, crop=1.0, recolor=True, rotate=True),
     "glass": dict(
-        sources=[commons("Stained glass", "Rose windows", "Tiffany glass", "Glass mosaics", per_query=700)],
+        sources=[commons("Stained glass", "Rose windows", "Tiffany glass", "Glass mosaics", per_query=700),
+                 commons("Glass art", "Sea glass", "Glass paperweights", "Dichroic glass", "Glass sculptures",
+                         key="art")],
         licence=COMMONS_LICENCE, crop=1.0, recolor=True, rotate=True),
     "bugs": dict(
         sources=[commons("Buprestidae", "Butterflies", "Moths", "Odonata", "Caterpillars", "Pentatomidae", "Curculionidae", "Cerambycidae", "Cicadidae", "Coccinellidae", "Scarabaeidae", "Chrysomelidae")],
@@ -60,6 +67,24 @@ SETS = {
     "minerals": dict(
         sources=[commons("Geodes", "Agate", "Malachite", "Opal", "Amethyst", "Fluorite", "Pyrite", "Azurite", "Tourmaline", "Labradorite", "Quartz", "Crystals", "Minerals")],
         licence=COMMONS_LICENCE, crop=1.0, recolor=True, rotate=True),
+    "deepsea": dict(
+        sources=[commons("Jellyfish", "Bioluminescence", "Deep-sea fish", "Ctenophora", "Nudibranchia",
+                         "Octopodidae", "Siphonophorae", "Coral reefs")],
+        licence=COMMONS_LICENCE, crop=1.0, recolor=True, rotate=True),
+    "space": dict(
+        sources=[commons("Nebulae", "Planetary nebulae", "Galaxies", "Images by the James Webb Space Telescope",
+                         "Star clusters")],
+        licence=COMMONS_LICENCE, crop=1.0, recolor=True, rotate=True),
+    "eyes": dict(
+        sources=[commons("Human eyes", "Eyes of animals", per_query=1200)],
+        licence=COMMONS_LICENCE, crop=1.0, recolor=True, rotate=True),
+    "neon": dict(
+        sources=[commons("Neon signs", "Night in Tokyo", "Times Square at night", "Light trails",
+                         "Cities at night", "Night photography")],
+        licence=COMMONS_LICENCE, crop=1.0, recolor=True, rotate=True),
+    "food": dict(       # real colours only: no blue sushi
+        sources=[commons("Sushi", "Fruits", "Desserts", "Candy", "Macarons", "Spices", "Vegetables", "Cakes")],
+        licence=COMMONS_LICENCE, crop=1.0, recolor=False, rotate=True),
     "emoji": dict(
         sources=[dict(key="main", kind="zip", size="~8 MB",
                       url="https://github.com/hfg-gmuend/openmoji/releases/latest/download/openmoji-72x72-color.zip")],
@@ -83,9 +108,11 @@ SETS = {
     "mine": dict(sources=[], licence="your own photos", crop=1.0, recolor=True, rotate=True),
 }
 # keys 1..9, 0 in the live view
-ORDER = ["flowers", "creepy", "puzzle", "textures", "paintings", "glass", "bugs", "minerals",
-         "emoji", "minecraft"]   # key 0: falls back to 'blocks' if minecraft isn't built
-# 'mine' (your own photos) and 'blocks' (free Luanti textures) build with --set
+# Live order: keys 1..9, 0 pick the first ten, , and . step through all of them.
+# minecraft falls back to 'blocks' (free Luanti look-alike) if it isn't built.
+ORDER = ["flowers", "creepy", "minecraft", "glass", "deepsea", "space", "eyes", "neon", "bugs",
+         "paintings", "minerals", "food", "puzzle", "blocks"]
+# also buildable with --set: textures, emoji, mine (your own photos)
 
 
 def raw_dir(name):

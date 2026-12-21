@@ -317,10 +317,11 @@ button:active{background:#22e4ff33}
 <img id="v" src="/stream.mjpg">
 <div id="bar">
  <button data-k="1">flowers</button><button data-k="2">creepy</button>
- <button data-k="3">puzzle</button><button data-k="4">texture</button>
- <button data-k="5">paint</button><button data-k="6">glass</button>
- <button data-k="7">bugs</button><button data-k="8">mineral</button>
- <button data-k="9">emoji</button><button data-k="0">minecraft</button>
+ <button data-k="3">minecraft</button><button data-k="4">glass</button>
+ <button data-k="5">deep sea</button><button data-k="6">space</button>
+ <button data-k="7">eyes</button><button data-k="8">neon</button>
+ <button data-k="9">bugs</button><button data-k="0">paintings</button>
+ <button class="p" data-k=",">&lt; deck</button><button class="p" data-k=".">deck &gt;</button>
  <button class="p" data-k="z">zoom +</button><button class="p" data-k="x">zoom -</button>
  <button data-k="-">tiles -</button><button data-k="+">tiles +</button>
  <button data-k="e">edges</button><button data-k="b">blend</button>

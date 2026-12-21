@@ -307,13 +307,14 @@ def extract_minecraft(dest):
     if jar.is_dir():               # an unpacked jar / resource pack / plain folder of block PNGs
         files = [(str(p.relative_to(jar)).replace("\\", "/"), p.read_bytes) for p in jar.rglob("*.png")]
         if any("/textures/block/" in "/" + f for f, _ in files):
-            files = [(f, r) for f, r in files if "/textures/block/" in "/" + f]
+            files = [(f, r) for f, r in files if re.search(r"/textures/(block|item)/", "/" + f)]
     else:                          # the game jar or a resource-pack .zip
         z = zipfile.ZipFile(jar)
         files = [(f, (lambda f=f: z.read(f))) for f in z.namelist()
-                 if f.endswith(".png") and "/textures/block/" in "/" + f]
+                 if f.endswith(".png") and re.search(r"/textures/(block|item)/", "/" + f)]
     for name, read in files:
         stem = Path(name).stem.lower()
+        item = "/textures/item/" in "/" + name
         img = cv2.imdecode(np.frombuffer(read(), np.uint8), cv2.IMREAD_UNCHANGED)
         if img is None:
             continue
@@ -326,6 +327,12 @@ def extract_minecraft(dest):
         if tint is not None:
             c = img[..., :3].astype(np.float32) * (np.array(tint, np.float32) / 255)
             img[..., :3] = c.astype(np.uint8)
+        if item:            # swords, food, spawn eggs...: drawn on black, as opaque tiles
+            if img.shape[2] < 4 or (img[..., 3] > 0).mean() < 0.15:
+                continue
+            a = img[..., 3:4].astype(np.float32) / 255
+            img = (img[..., :3].astype(np.float32) * a).astype(np.uint8)
+            stem = "item_" + stem
         cv2.imwrite(str(out / f"{stem}.png"), img)
         n += 1
     print(f"  {n} block textures from {jar}")

@@ -404,9 +404,9 @@ class Live:
     """Live state + key handling. All built banks for the chosen grid are
     preloaded so switching set / tile size is instant."""
 
-    HELP = ("keys: 1 flowers 2 creepy 3 puzzle 4 textures 5 paintings 6 glass 7 bugs "
-            "8 minerals 9 emoji 0 minecraft/blocks | e edges  +/- tile size  z/x zoom in/out  i j k l pan  [ ] resolution "
-            "(or mouse wheel + drag)  b blend  s snapshot  q quit")
+    HELP = ("keys: 1 flowers 2 creepy 3 minecraft 4 glass 5 deepsea 6 space 7 eyes 8 neon 9 bugs "
+            "0 paintings  , . previous/next deck | e edges  +/- tile size  z/x zoom in/out  i j k l pan  "
+            "[ ] resolution (or mouse wheel + drag)  b blend  s snapshot  q quit")
     SIZES = (320, 480, 640, 960, 1280, 1920, 2560)   # output long side: [ ] step, r cycles
     ZOOM_MIN_TILE = 32      # zoomed views use tiles at least this big (sharper)
 
@@ -416,7 +416,7 @@ class Live:
         # memory: quick start-up and little RAM (phones, the 4 GB Pi), at the
         # cost of a short pause the first time you switch to a deck.
         self.paths, self.cache = {}, OrderedDict()
-        for name in tilesets.ORDER + ["blocks"]:   # blocks: key 0 fallback
+        for name in tilesets.ORDER + [n for n in tilesets.SETS if n not in tilesets.ORDER]:
             for path in sorted((tilesets.ROOT / name).glob(f"tiles_*_g{args.grid}.npz")):
                 self.paths[name, int(path.stem.split("_")[1])] = path
         if not self.paths:
@@ -527,6 +527,16 @@ class Live:
         name = name or self.set
         return sorted(t for n, t in self.paths if n == name)
 
+    def decks(self):
+        """Built decks in live order (ORDER first, then anything else built)."""
+        names = list(dict.fromkeys(n for n, _ in self.paths))
+        return sorted(names, key=lambda n: tilesets.ORDER.index(n) if n in tilesets.ORDER else 99)
+
+    def switch(self, name):
+        self.set = name
+        self.tile = self.nearest_tile(self.tile)
+        self.say(f"deck: {name}")
+
     def nearest_tile(self, want):
         return min(self.sizes(), key=lambda t: abs(t - want))
 
@@ -549,11 +559,14 @@ class Live:
             if name == "minecraft" and not self.sizes(name):
                 name = "blocks"                 # free look-alike until minecraft is built
             if not self.sizes(name):
-                self.say(f"set '{name}' not built: python3 mosaic.py build --set {name} "
+                self.say(f"set '{name}' not built (yet): python3 mosaic.py build --set {name} "
                          f"--grid {self.args.grid}")
                 return True
-            self.set = name
-            self.tile = self.nearest_tile(self.tile)
+            self.switch(name)
+        elif key in ",.<>":                     # previous / next built deck
+            decks = self.decks()
+            i = decks.index(self.set) if self.set in decks else 0
+            self.switch(decks[(i + (1 if key in ".>" else -1)) % len(decks)])
         elif key == "e":
             r.edge_weight = 0.0 if r.edge_weight > 0 else self.edge_on_weight
         elif key in "+=-_":
